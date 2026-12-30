@@ -33,6 +33,18 @@ pub struct DiagnosticItem {
     pub hints: Vec<String>,
 }
 
+/// Article metadata mounted at `/_meta.json` and passed to `typress_doc(meta, doc)`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DocMeta {
+    pub title: String,
+    pub summary: String,
+    pub author: String,
+    pub published_at: String,
+    pub updated_at: String,
+    pub slug: String,
+    pub tags: Vec<String>,
+}
+
 /// Output of an HTML compilation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HtmlCompileOutput {
@@ -122,12 +134,42 @@ impl TypstEngine {
         hex::encode(hasher.finalize())
     }
 
+    /// Compute the deterministic cache hash for a compiled PDF including article metadata.
+    ///
+    /// Updating title, summary, author, dates, slug, or tags changes this hash so stale
+    /// cached PDFs are invalidated cleanly.
+    pub fn compute_pdf_cache_hash(
+        source_typ: &str,
+        template_version: i64,
+        meta: &DocMeta,
+    ) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(source_typ.as_bytes());
+        hasher.update(b"\n---tpl---\n");
+        hasher.update(template_version.to_string().as_bytes());
+        hasher.update(b"\n---meta---\n");
+        hasher.update(serialize_doc_meta(meta).as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
     /// Compile Typst source + global template into post-processed HTML fragment + TOC.
     /// Never performs network access; `#pic(...)` renders directly as native `<img>`.
     pub async fn compile_html(
         &self,
         source_typ: &str,
         template_code: &str,
+    ) -> HtmlCompileOutput {
+        self.compile_html_with_meta(source_typ, template_code, &DocMeta::default())
+            .await
+    }
+
+    /// Compile Typst source + global template + article metadata into HTML fragment + TOC.
+    /// Never performs network access; `#pic(...)` renders directly as native `<img>`.
+    pub async fn compile_html_with_meta(
+        &self,
+        source_typ: &str,
+        template_code: &str,
+        meta: &DocMeta,
     ) -> HtmlCompileOutput {
         let _permit = match self.compile_semaphore.acquire().await {
             Ok(p) => p,
@@ -146,6 +188,7 @@ impl TypstEngine {
         let packages_dir = Some(self.packages_dir.clone());
         let source_owned = source_typ.to_owned();
         let template_owned = template_code.to_owned();
+        let meta_json = serialize_doc_meta(meta);
 
         match tokio::task::spawn_blocking(move || {
             compile_html_blocking(
@@ -153,6 +196,7 @@ impl TypstEngine {
                 font_store,
                 &source_owned,
                 &template_owned,
+                meta_json,
                 packages_dir,
             )
         })
@@ -180,6 +224,21 @@ impl TypstEngine {
         template_code: &str,
         allowed_hosts: &[String],
     ) -> PdfCompileOutput {
+        self.compile_pdf_with_meta(source_typ, template_code, allowed_hosts, &DocMeta::default())
+            .await
+    }
+
+    /// Compile Typst source + global template + article metadata into a PDF document.
+    ///
+    /// Fetches allowed `https://` `#pic(...)` images with strict SSRF checks and disk caching;
+    /// any blocked or unreachable image degrades gracefully to the template placeholder box.
+    pub async fn compile_pdf_with_meta(
+        &self,
+        source_typ: &str,
+        template_code: &str,
+        allowed_hosts: &[String],
+        meta: &DocMeta,
+    ) -> PdfCompileOutput {
         let fetched =
             remote_images::fetch_remote_images(source_typ, allowed_hosts, &self.img_cache_dir)
                 .await;
@@ -200,6 +259,7 @@ impl TypstEngine {
         let packages_dir = Some(self.packages_dir.clone());
         let source_owned = source_typ.to_owned();
         let template_owned = template_code.to_owned();
+        let meta_json = serialize_doc_meta(meta);
 
         match tokio::task::spawn_blocking(move || {
             compile_pdf_blocking(
@@ -207,6 +267,7 @@ impl TypstEngine {
                 font_store,
                 &source_owned,
                 &template_owned,
+                meta_json,
                 fetched.manifest_json,
                 fetched.files,
                 packages_dir,
@@ -249,8 +310,31 @@ impl TypstEngine {
         template_code: &str,
         allowed_hosts: &[String],
     ) -> anyhow::Result<Vec<u8>> {
+        self.get_or_compile_cached_pdf_with_meta(
+            slug,
+            content_hash,
+            source_typ,
+            template_code,
+            allowed_hosts,
+            &DocMeta::default(),
+        )
+        .await
+    }
+
+    /// Return cached PDF bytes for `(slug, cache_hash)` if present, otherwise compile with
+    /// article metadata (coalescing concurrent cold-cache requests via singleflight),
+    /// atomically write to `pdf_cache_dir/{slug}-{cache_hash}.pdf`, and return the PDF bytes.
+    pub async fn get_or_compile_cached_pdf_with_meta(
+        &self,
+        slug: &str,
+        cache_hash: &str,
+        source_typ: &str,
+        template_code: &str,
+        allowed_hosts: &[String],
+        meta: &DocMeta,
+    ) -> anyhow::Result<Vec<u8>> {
         let safe_slug = sanitize_cache_token(slug);
-        let safe_hash = sanitize_cache_token(content_hash);
+        let safe_hash = sanitize_cache_token(cache_hash);
         let cache_key = format!("{safe_slug}-{safe_hash}");
         let cache_path = self.pdf_cache_dir.join(format!("{cache_key}.pdf"));
 
@@ -267,7 +351,7 @@ impl TypstEngine {
         }
 
         let out = self
-            .compile_pdf(source_typ, template_code, allowed_hosts)
+            .compile_pdf_with_meta(source_typ, template_code, allowed_hosts, meta)
             .await;
 
         if !out.ok {
@@ -345,18 +429,36 @@ impl TypstEngine {
         &self,
         template_code: &str,
     ) -> Result<Vec<DiagnosticItem>, Vec<DiagnosticItem>> {
+        // Keep `#include "/template.typ"` so legacy templates without `typress_doc`
+        // (which define top-level `#set`/`#show` rules) are still validated in both targets.
+        // Templates exporting `typress_doc` with only top-level `#let` bindings produce empty
+        // content from `#include` while `MAIN_HEADER` invokes `typress_doc(json("/_meta.json"), doc)`.
         const PROBE_POST: &str = "#include \"/template.typ\"\n\n\
             = Template Check\n\n\
             Hello $E = m c^2$.\n\n\
             #callout(kind: \"note\")[Check]\n\n\
             #pic(\"https://blocked.invalid/check.png\", alt: \"Check\")\n";
 
-        let html_out = self.compile_html(PROBE_POST, template_code).await;
+        let probe_meta = DocMeta {
+            title: "Template Validation".to_string(),
+            summary: "Validating HTML and PDF targets.".to_string(),
+            author: "TyPress".to_string(),
+            published_at: "2026-01-01".to_string(),
+            updated_at: "2026-01-01".to_string(),
+            slug: "template-check".to_string(),
+            tags: vec!["typst".to_string(), "preview".to_string()],
+        };
+
+        let html_out = self
+            .compile_html_with_meta(PROBE_POST, template_code, &probe_meta)
+            .await;
         if !html_out.ok {
             return Err(html_out.diagnostics);
         }
 
-        let pdf_out = self.compile_pdf(PROBE_POST, template_code, &[]).await;
+        let pdf_out = self
+            .compile_pdf_with_meta(PROBE_POST, template_code, &[], &probe_meta)
+            .await;
         if !pdf_out.ok {
             let mut diags = pdf_out.diagnostics;
             for w in html_out.diagnostics {
@@ -377,6 +479,10 @@ impl TypstEngine {
     }
 }
 
+fn serialize_doc_meta(meta: &DocMeta) -> String {
+    serde_json::to_string(meta).unwrap_or_else(|_| "{}".to_string())
+}
+
 async fn read_cached_pdf(cache_path: &Path) -> Option<Vec<u8>> {
     let bytes = tokio::fs::read(cache_path).await.ok()?;
     if bytes.starts_with(b"%PDF-") {
@@ -391,6 +497,7 @@ fn compile_html_blocking(
     font_store: Arc<FontStore>,
     source_typ: &str,
     template_code: &str,
+    meta_json: String,
     packages_dir: Option<PathBuf>,
 ) -> HtmlCompileOutput {
     let world = BlogWorld::new(
@@ -398,6 +505,7 @@ fn compile_html_blocking(
         font_store,
         source_typ,
         template_code,
+        meta_json,
         "{}".to_string(),
         HashMap::new(),
         packages_dir,
@@ -439,11 +547,13 @@ fn compile_html_blocking(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_pdf_blocking(
     library: Arc<LazyHash<Library>>,
     font_store: Arc<FontStore>,
     source_typ: &str,
     template_code: &str,
+    meta_json: String,
     manifest_json: String,
     remote_files: HashMap<String, typst::foundations::Bytes>,
     packages_dir: Option<PathBuf>,
@@ -453,6 +563,7 @@ fn compile_pdf_blocking(
         font_store,
         source_typ,
         template_code,
+        meta_json,
         manifest_json,
         remote_files,
         packages_dir,
@@ -697,6 +808,11 @@ $ integral_0^infinity e^(-x^2) d x = sqrt(pi) / 2 $
 
     #[tokio::test]
     async fn test_diagnostic_line_offset_for_post_and_template() {
+        assert_eq!(
+            world::MAIN_HEADER.matches('\n').count(),
+            world::MAIN_HEADER_LINES,
+            "MAIN_HEADER must remain exactly MAIN_HEADER_LINES lines"
+        );
         let engine = test_engine();
 
         // Error on line 3 of post.typ (line 4 of /main.typ due to 1-line MAIN_HEADER)
@@ -816,30 +932,60 @@ Hello world with $a^2 + b^2 = c^2$.
     async fn test_validate_template_rejects_paged_only_error() {
         let engine = test_engine();
 
-        // 1. Paged-only error inside top-level `#show: doc => context if target() == "paged" { ... }`
-        let bad_paged_show_tpl = format!(
-            "{DEFAULT_TEMPLATE}\n#show: doc => context if target() == \"paged\" {{\n  let bad = unknown_paged_only_ident\n  doc\n}} else {{\n  doc\n}}\n"
+        // 1. Paged-only error inside exported `typress_doc(meta, body)`
+        let bad_typress_doc_tpl = format!(
+            "{DEFAULT_TEMPLATE}\n#let typress_doc(meta, body) = {{\n  show: doc => context if target() == \"paged\" {{\n    let bad = unknown_typress_doc_paged_ident\n    doc\n  }} else {{\n    doc\n  }}\n  body\n}}\n"
         );
-        let html_out = engine
-            .compile_html("= Check\n\nHello.\n", &bad_paged_show_tpl)
+        let html_doc_out = engine
+            .compile_html("= Check\n\nHello.\n", &bad_typress_doc_tpl)
             .await;
         assert!(
-            html_out.ok,
-            "HTML mode should pass when error is isolated to paged target: {:?}",
-            html_out.diagnostics
+            html_doc_out.ok,
+            "HTML mode should pass when error is isolated to typress_doc paged branch: {:?}",
+            html_doc_out.diagnostics
         );
-        let diags = engine
-            .validate_template(&bad_paged_show_tpl)
+        let doc_diags = engine
+            .validate_template(&bad_typress_doc_tpl)
             .await
-            .expect_err("validate_template must reject top-level paged-only errors");
+            .expect_err("validate_template must reject typress_doc paged-only errors");
         assert!(
-            diags
+            doc_diags
                 .iter()
                 .any(|d| d.severity == "error" && d.file == "template.typ"),
-            "expected template.typ error diagnostic, got: {diags:?}"
+            "expected template.typ error diagnostic from typress_doc, got: {doc_diags:?}"
         );
 
-        // 2. Paged-only error inside a dual-target macro invoked by PROBE_POST (`#callout`)
+        // 2. Paged-only error inside a legacy top-level `#show` rule (template WITHOUT `typress_doc`)
+        let legacy_bad_paged_show_tpl = r#"
+#let pic(url, alt: "", caption: none, width: auto) = []
+#let callout(kind: "note", title: none, body) = body
+#show: doc => context if target() == "paged" {
+  let bad = unknown_legacy_paged_ident
+  doc
+} else {
+  doc
+}
+"#;
+        let html_legacy_out = engine
+            .compile_html("= Check\n\nHello.\n", legacy_bad_paged_show_tpl)
+            .await;
+        assert!(
+            html_legacy_out.ok,
+            "HTML mode should pass for legacy template paged-only error: {:?}",
+            html_legacy_out.diagnostics
+        );
+        let legacy_diags = engine
+            .validate_template(legacy_bad_paged_show_tpl)
+            .await
+            .expect_err("validate_template must reject legacy top-level paged-only errors");
+        assert!(
+            legacy_diags
+                .iter()
+                .any(|d| d.severity == "error" && d.file == "template.typ"),
+            "expected template.typ error diagnostic from legacy #show, got: {legacy_diags:?}"
+        );
+
+        // 3. Paged-only error inside a dual-target macro invoked by PROBE_POST (`#callout`)
         let bad_paged_macro_tpl = format!(
             "{DEFAULT_TEMPLATE}\n#let callout(kind: \"note\", title: none, body) = context {{\n  if target() == \"html\" {{\n    html.elem(\"aside\", body)\n  }} else {{\n    let bad = unknown_macro_paged_ident\n    body\n  }}\n}}\n"
         );
@@ -861,6 +1007,141 @@ Hello world with $a^2 + b^2 = c^2$.
                 .any(|d| d.severity == "error" && d.file == "template.typ"),
             "expected template.typ error diagnostic from macro, got: {macro_diags:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_compile_with_doc_meta_and_pdf_cache_hash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TypstEngine::new(
+            dir.path().join("pdf"),
+            dir.path().join("img"),
+            dir.path().join("pkg"),
+            2,
+        )
+        .expect("init TypstEngine");
+
+        let meta = DocMeta {
+            title: "Meta Header Only In PDF".to_string(),
+            summary: "A concise publication subtitle.".to_string(),
+            author: "Saul Chen".to_string(),
+            published_at: "2026-12-30T08:00:00Z".to_string(),
+            updated_at: "2026-12-30T09:00:00Z".to_string(),
+            slug: "meta-demo".to_string(),
+            tags: vec!["rust".to_string(), "typst".to_string()],
+        };
+        let src = "= Introduction\n\nBody paragraph with $E = m c^2$.\n\n```rust\nfn main() {}\n```\n";
+
+        // HTML mode: 0 warnings and no duplicated PDF title header.
+        let html_out = engine
+            .compile_html_with_meta(src, DEFAULT_TEMPLATE, &meta)
+            .await;
+        assert!(html_out.ok, "HTML compile failed: {:?}", html_out.diagnostics);
+        assert!(
+            html_out.diagnostics.is_empty(),
+            "expected zero warnings in HTML mode with DocMeta, got: {:?}",
+            html_out.diagnostics
+        );
+        assert!(
+            !html_out.html.contains("Meta Header Only In PDF"),
+            "HTML output must not render PDF title header"
+        );
+        assert!(html_out.html.contains("Body paragraph"));
+
+        // PDF mode: valid %PDF- bytes with publication header rendered.
+        let pdf_with_meta = engine
+            .compile_pdf_with_meta(src, DEFAULT_TEMPLATE, &[], &meta)
+            .await;
+        assert!(
+            pdf_with_meta.ok,
+            "PDF compile with DocMeta failed: {:?}",
+            pdf_with_meta.diagnostics
+        );
+        assert!(pdf_with_meta.pdf.starts_with(b"%PDF-"));
+        assert!(pdf_with_meta.pdf.len() > 500);
+
+        let pdf_without_meta = engine
+            .compile_pdf_with_meta(src, DEFAULT_TEMPLATE, &[], &DocMeta::default())
+            .await;
+        assert!(pdf_without_meta.ok);
+        assert_ne!(
+            pdf_with_meta.pdf, pdf_without_meta.pdf,
+            "PDF with non-empty DocMeta title should differ from PDF without header"
+        );
+
+        // Cache hash must be 64 hex chars and invalidate when metadata changes.
+        let hash1 = TypstEngine::compute_pdf_cache_hash(src, 1, &meta);
+        assert_eq!(hash1.len(), 64);
+        assert!(hash1.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let mut updated_meta = meta.clone();
+        updated_meta.tags.push("pdf".to_string());
+        let hash2 = TypstEngine::compute_pdf_cache_hash(src, 1, &updated_meta);
+        assert_ne!(hash1, hash2, "changing DocMeta tags must change PDF cache hash");
+
+        let cached_pdf = engine
+            .get_or_compile_cached_pdf_with_meta(
+                "meta-demo",
+                &hash1,
+                src,
+                DEFAULT_TEMPLATE,
+                &[],
+                &meta,
+            )
+            .await
+            .expect("cached PDF with meta should compile");
+        assert!(cached_pdf.starts_with(b"%PDF-"));
+        assert!(
+            dir.path()
+                .join("pdf")
+                .join(format!("meta-demo-{hash1}.pdf"))
+                .is_file()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_legacy_template_without_typress_doc_backward_compat() {
+        let engine = test_engine();
+        let legacy_tpl = r#"
+#let callout(kind: "note", title: none, body) = context {
+  if target() == "html" {
+    html.elem("aside", body)
+  } else {
+    block(inset: 8pt, stroke: 0.5pt + luma(180), body)
+  }
+}
+#set text(lang: "zh")
+"#;
+        let meta = DocMeta {
+            title: "Legacy Post".to_string(),
+            author: "Author".to_string(),
+            published_at: "2026-12-30".to_string(),
+            tags: vec!["legacy".to_string()],
+            ..DocMeta::default()
+        };
+        let src = "= Legacy Heading\n\n#callout[Still works!]\n";
+
+        let html_out = engine.compile_html_with_meta(src, legacy_tpl, &meta).await;
+        assert!(
+            html_out.ok,
+            "legacy template HTML compile failed: {:?}",
+            html_out.diagnostics
+        );
+        assert!(
+            html_out.diagnostics.is_empty(),
+            "expected zero warnings for legacy template HTML, got: {:?}",
+            html_out.diagnostics
+        );
+        assert!(html_out.html.contains("Still works!"));
+
+        let pdf_out = engine
+            .compile_pdf_with_meta(src, legacy_tpl, &[], &meta)
+            .await;
+        assert!(
+            pdf_out.ok,
+            "legacy template PDF compile failed: {:?}",
+            pdf_out.diagnostics
+        );
+        assert!(pdf_out.pdf.starts_with(b"%PDF-"));
     }
 
     #[tokio::test]

@@ -14,7 +14,10 @@ use typst_kit::datetime::Time;
 use typst_kit::fonts::FontStore;
 
 /// Prefix prepended to every post before compilation so global macros/styles are in scope.
-pub const MAIN_HEADER: &str = "#import \"/template.typ\": *\n";
+///
+/// MUST remain a single line (`MAIN_HEADER_LINES == 1`) so `/main.typ` diagnostic line numbers
+/// map back to `post.typ` with exact 1-line offset subtraction.
+pub const MAIN_HEADER: &str = "#import \"/template.typ\" as _typress_tpl; #import \"/template.typ\": *; #show: doc => if \"typress_doc\" in dictionary(_typress_tpl) { (_typress_tpl.typress_doc)(json(\"/_meta.json\"), doc) } else { doc }\n";
 
 /// Number of lines in `MAIN_HEADER` (used to offset `/main.typ` diagnostic line numbers).
 pub const MAIN_HEADER_LINES: usize = 1;
@@ -22,12 +25,14 @@ pub const MAIN_HEADER_LINES: usize = 1;
 pub const MAIN_VPATH: &str = "/main.typ";
 pub const TEMPLATE_VPATH: &str = "/template.typ";
 pub const MANIFEST_VPATH: &str = "/_remote/manifest.json";
+pub const META_VPATH: &str = "/_meta.json";
 
 /// Sandboxed in-memory [`typst::World`] implementation for TyPress.
 ///
 /// Virtual filesystem layout:
 /// - `/template.typ`: active global Typst template
 /// - `/main.typ`: `MAIN_HEADER` + post source
+/// - `/_meta.json`: article metadata JSON passed to `typress_doc(meta, doc)`
 /// - `/_remote/manifest.json`: remote image URL -> virtual path JSON map
 /// - `/_remote/<sha256>.<ext>`: fetched remote image bytes (PDF mode only)
 /// - `@preview/...`: optional read-only package files strictly inside `packages_dir`
@@ -38,9 +43,11 @@ pub struct BlogWorld {
     main_id: FileId,
     template_id: FileId,
     manifest_id: FileId,
+    meta_id: FileId,
     main_source: Source,
     template_source: Source,
     manifest_bytes: Bytes,
+    meta_bytes: Bytes,
     remote_files: HashMap<String, Bytes>,
     packages_dir: Option<PathBuf>,
     package_sources: RwLock<HashMap<FileId, Source>>,
@@ -50,11 +57,13 @@ pub struct BlogWorld {
 
 impl BlogWorld {
     /// Construct a new sandboxed `BlogWorld` for a single compilation.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         library: Arc<LazyHash<Library>>,
         font_store: Arc<FontStore>,
         post_source: &str,
         template_code: &str,
+        meta_json: String,
         manifest_json: String,
         remote_files: HashMap<String, Bytes>,
         packages_dir: Option<PathBuf>,
@@ -62,11 +71,13 @@ impl BlogWorld {
         let main_id = project_file_id(MAIN_VPATH);
         let template_id = project_file_id(TEMPLATE_VPATH);
         let manifest_id = project_file_id(MANIFEST_VPATH);
+        let meta_id = project_file_id(META_VPATH);
 
         let full_main = format!("{MAIN_HEADER}{post_source}");
         let main_source = Source::new(main_id, full_main);
         let template_source = Source::new(template_id, template_code.to_owned());
         let manifest_bytes = Bytes::from_string(manifest_json);
+        let meta_bytes = Bytes::from_string(meta_json);
 
         Self {
             library,
@@ -74,9 +85,11 @@ impl BlogWorld {
             main_id,
             template_id,
             manifest_id,
+            meta_id,
             main_source,
             template_source,
             manifest_bytes,
+            meta_bytes,
             remote_files,
             packages_dir,
             package_sources: RwLock::new(HashMap::new()),
@@ -203,6 +216,9 @@ impl World for BlogWorld {
         }
         if id == self.manifest_id {
             return Ok(self.manifest_bytes.clone());
+        }
+        if id == self.meta_id {
+            return Ok(self.meta_bytes.clone());
         }
 
         match id.root() {

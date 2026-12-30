@@ -501,6 +501,147 @@ fn extract_attr(attrs: &str, target_name: &str) -> Option<String> {
     None
 }
 
+/// Convert an HTML fragment or document into normalized plain text suitable for
+/// full-text search indexing and word counting.
+///
+/// 1. Strips complete `<style ...>...</style>` and `<script ...>...</script>` blocks
+///    (case-insensitive) so CSS/JS never leaks into plain text.
+/// 2. Strips HTML comments and remaining tags (preserving word boundaries across
+///    block-level tags), decodes HTML entities, and collapses whitespace into single spaces.
+pub fn extract_plain_text_from_html(html: &str) -> String {
+    let without_blocks = strip_style_and_script_blocks(html);
+    let mut stripped = String::with_capacity(without_blocks.len());
+    let bytes = without_blocks.as_bytes();
+    let mut pos = 0;
+
+    while pos < bytes.len() {
+        let Some(rel_lt) = without_blocks[pos..].find('<') else {
+            stripped.push_str(&without_blocks[pos..]);
+            break;
+        };
+        let lt = pos + rel_lt;
+        stripped.push_str(&without_blocks[pos..lt]);
+
+        let rest = &without_blocks[lt..];
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            if let Some(end_rel) = after_comment.find("-->") {
+                pos = lt + 4 + end_rel + 3;
+                continue;
+            } else {
+                break;
+            }
+        }
+
+        if let Some(gt_rel) = find_tag_end(rest) {
+            let inner_tag = &without_blocks[lt + 1..lt + gt_rel];
+            let trimmed = inner_tag.trim_start();
+            let name_slice = trimmed.strip_prefix('/').unwrap_or(trimmed).trim_start();
+            let name_end = name_slice
+                .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                .unwrap_or(name_slice.len());
+            if is_block_tag_name(&name_slice[..name_end]) {
+                stripped.push(' ');
+            }
+            pos = lt + gt_rel + 1;
+        } else {
+            // Unclosed `<...` at end of input: stop stripping cleanly.
+            break;
+        }
+    }
+
+    let decoded = decode_html_entities(&stripped);
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_style_and_script_blocks(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let bytes = html.as_bytes();
+    let mut pos = 0;
+
+    while pos < bytes.len() {
+        let Some(rel_lt) = html[pos..].find('<') else {
+            out.push_str(&html[pos..]);
+            break;
+        };
+        let lt = pos + rel_lt;
+        out.push_str(&html[pos..lt]);
+
+        let matched = if let Some((attrs_start, open_end)) = parse_open_tag_at(html, lt, "style") {
+            Some(("style", attrs_start, open_end))
+        } else if let Some((attrs_start, open_end)) = parse_open_tag_at(html, lt, "script") {
+            Some(("script", attrs_start, open_end))
+        } else {
+            None
+        };
+
+        if let Some((tag, attrs_start, open_end)) = matched {
+            let attrs = &html[attrs_start..open_end - 1];
+            let is_self_closing = attrs.trim_end().ends_with('/');
+            out.push(' ');
+            if is_self_closing {
+                pos = open_end;
+            } else if let Some((_close_start_rel, close_end_rel)) =
+                find_close_tag(&html[open_end..], tag)
+            {
+                pos = open_end + close_end_rel;
+            } else {
+                // Unclosed <style> or <script>: consume to EOF so raw CSS/JS never leaks.
+                break;
+            }
+            continue;
+        }
+
+        out.push('<');
+        pos = lt + 1;
+    }
+
+    out
+}
+
+fn is_block_tag_name(tag: &str) -> bool {
+    const BLOCK_TAGS: &[&str] = &[
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "br",
+        "caption",
+        "dd",
+        "details",
+        "div",
+        "dl",
+        "dt",
+        "figcaption",
+        "figure",
+        "footer",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "li",
+        "main",
+        "nav",
+        "ol",
+        "p",
+        "pre",
+        "section",
+        "summary",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "tr",
+        "ul",
+    ];
+    BLOCK_TAGS.iter().any(|&t| tag.eq_ignore_ascii_case(t))
+}
+
 /// Strip HTML tags, decode HTML entities, and normalize whitespace to produce plain text.
 fn extract_plain_text(html_fragment: &str) -> String {
     let mut stripped = String::with_capacity(html_fragment.len());
@@ -728,5 +869,41 @@ mod tests {
 
         // Idempotent when called again.
         assert_eq!(wrap_block_math(&processed), processed);
+    }
+
+    #[test]
+    fn test_extract_plain_text_from_html() {
+        let html = r#"
+<style type="text/css">
+  .typ-code { color: red; font-weight: bold; }
+  body > p { margin: 0; }
+</style>
+<STYLE>.upper { display: none; }</STYLE>
+<script>
+  const secret = "do not index";
+  if (a < b && c > d) { alert("</p>"); }
+</script>
+<SCRIPT src="https://example.com/app.js" />
+<!-- don't leak html comment -->
+<h2 id="h-intro">Hello &amp; <code>Typst</code></h2>
+<p>First paragraph with &quot;quotes&quot; &amp; &lt;tags&gt; &apos;ok&apos; &#x2713;.</p><p>Second&nbsp;paragraph with <math><mi>E</mi><mo>=</mo><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></math>.</p>
+<div class="typ-math-block"><math display="block"><mfrac><mn>1</mn><mn>2</mn></mfrac></math></div>
+<p>中文内容<br/>第二行</p>
+"#;
+
+        let plain = extract_plain_text_from_html(html);
+        assert!(
+            !plain.contains("typ-code")
+                && !plain.contains("font-weight")
+                && !plain.contains("upper")
+                && !plain.contains("secret")
+                && !plain.contains("alert")
+                && !plain.contains("html comment"),
+            "style/script/comment contents must not leak into plain text: {plain}"
+        );
+        assert_eq!(
+            plain,
+            "Hello & Typst First paragraph with \"quotes\" & <tags> 'ok' ✓. Second paragraph with E=mc2. 12 中文内容 第二行"
+        );
     }
 }

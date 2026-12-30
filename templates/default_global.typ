@@ -123,32 +123,78 @@
   }
 }
 
-#set text(lang: "zh")
+// 4. Document wrapper invoked automatically by TyPress via MAIN_HEADER:
+//    - HTML target: sets language metadata only (zero page/font warnings;
+//      page chrome and article header are rendered by the web theme)
+//    - Paged (PDF) target: applies A4 layout, CJK fallback fonts, styled code/links,
+//      and a publication-grade title header when `meta.title` is non-empty
+#let typress_doc(meta, body) = {
+  set text(lang: "zh")
+  show: doc => context if target() == "paged" {
+    set text(
+      font: (
+        "Libertinus Serif",
+        "Noto Serif CJK SC",
+        "Source Han Serif SC",
+        "Microsoft YaHei",
+        "SimSun",
+      ),
+      size: 10.5pt,
+    )
+    set page(paper: "a4", margin: (x: 2.2cm, y: 2.4cm), numbering: "1 / 1")
+    set par(leading: 0.72em, justify: true)
+    show raw.where(block: true): block.with(
+      fill: luma(246),
+      inset: 10pt,
+      radius: 4pt,
+      width: 100%,
+      stroke: 0.5pt + luma(222),
+    )
+    show link: set text(fill: rgb("#1d4ed8"))
 
-// Paged (PDF)-only rules & CJK font fallback chain
-// (guarded so HTML export emits zero page/font warnings on any OS)
-#show: doc => context if target() == "paged" {
-  set text(
-    font: (
-      "Libertinus Serif",
-      "Noto Serif CJK SC",
-      "Source Han Serif SC",
-      "Microsoft YaHei",
-      "SimSun",
-    ),
-    size: 10.5pt,
-  )
-  set page(paper: "a4", margin: (x: 2.2cm, y: 2.4cm), numbering: "1 / 1")
-  set par(leading: 0.72em, justify: true)
-  show raw.where(block: true): block.with(
-    fill: luma(246),
-    inset: 10pt,
-    radius: 4pt,
-    width: 100%,
-    stroke: 0.5pt + luma(222),
-  )
-  show link: set text(fill: rgb("#1d4ed8"))
-  doc
-} else {
-  doc
+    let doc_title = meta.at("title", default: "")
+    if doc_title != "" {
+      let doc_summary = meta.at("summary", default: "")
+      let doc_author = meta.at("author", default: "")
+      let doc_published = meta.at("published_at", default: "")
+      let doc_tags = meta.at("tags", default: ())
+
+      let meta_parts = ()
+      if doc_author != "" {
+        meta_parts.push(doc_author)
+      }
+      if doc_published != "" {
+        let date_str = if doc_published.match(regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}T")) != none {
+          doc_published.slice(0, 10)
+        } else {
+          doc_published
+        }
+        meta_parts.push(date_str)
+      }
+      if type(doc_tags) == array and doc_tags.len() > 0 {
+        let non_empty_tags = doc_tags.filter(t => type(t) == str and t != "")
+        if non_empty_tags.len() > 0 {
+          meta_parts.push(non_empty_tags.map(t => "#" + t).join(", "))
+        }
+      }
+
+      block(width: 100%, above: 0pt, below: 0pt, {
+        set par(leading: 0.55em, justify: false)
+        block(above: 0pt, below: 0pt, text(size: 19pt, weight: "bold", fill: luma(20), doc_title))
+        if doc_summary != "" {
+          block(above: 4pt, below: 0pt, text(size: 9.5pt, fill: luma(90), doc_summary))
+        }
+        if meta_parts.len() > 0 {
+          block(above: 6pt, below: 0pt, text(size: 8.5pt, fill: luma(110), meta_parts.join(" · ")))
+        }
+        block(above: 8pt, below: 0pt, line(length: 100%, stroke: 0.5pt + luma(215)))
+      })
+      v(10pt)
+    }
+
+    doc
+  } else {
+    doc
+  }
+  body
 }
