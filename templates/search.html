@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="container narrow-container">
+  <header class="page-header">
+    <h1 class="page-title">站内搜索</h1>
+    <p class="page-subtitle">全文检索已发布的文章与独立页面。</p>
+  </header>
+
+  <form class="search-page-form" action="/search" method="get" role="search">
+    <input
+      type="search"
+      name="q"
+      class="search-page-input"
+      value="{{ query }}"
+      placeholder="输入关键词搜索标题、摘要或正文…"
+      aria-label="搜索关键词"
+      autocomplete="off"
+      autofocus
+    >
+    <button type="submit" class="search-page-submit">搜索</button>
+  </form>
+
+  {% if query.is_empty() %}
+  <div class="empty-state">
+    <p class="empty-state-title">输入关键词开始搜索</p>
+    <p class="empty-state-desc">支持中英文全文检索；在站内任意页面也可按 <kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd> 随时唤起快捷搜索。</p>
+  </div>
+  {% else if results.is_empty() %}
+  <div class="empty-state">
+    <p class="empty-state-title">未找到与「{{ query }}」相关的内容</p>
+    <p class="empty-state-desc">试试更简短的关键词，或前往 <a href="/archives">归档</a> 与 <a href="/tags">标签</a> 浏览全部文章。</p>
+  </div>
+  {% else %}
+  <div class="search-meta-bar">
+    <span>关键词「<strong>{{ query }}</strong>」共找到 <strong>{{ results.len() }}</strong> 条结果</span>
+  </div>
+  <div class="search-result-list">
+    {% for item in results %}
+    <article class="search-result-card" data-slug="{{ item.slug }}">
+      <div class="post-card-meta">
+        <span class="search-kind-badge">{{ item.kind_label }}</span>
+        {% if !item.date_display.is_empty() %}
+        <span class="meta-dot" aria-hidden="true">·</span>
+        <time class="post-card-date">{{ item.date_display }}</time>
+        {% endif %}
+      </div>
+      <h2 class="search-result-title">
+        <a href="{{ item.url }}">{{ item.title }}</a>
+      </h2>
+      {% if !item.snippet_html.is_empty() %}
+      <p class="search-result-snippet">{{ item.snippet_html|safe }}</p>
+      {% else if !item.summary.is_empty() %}
+      <p class="search-result-snippet">{{ item.summary }}</p>
+      {% endif %}
+      <a class="post-card-readmore" href="{{ item.url }}">查看内容 →</a>
+    </article>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

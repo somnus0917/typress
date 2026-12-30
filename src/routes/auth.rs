@@ -53,7 +53,8 @@ async fn login(
     }
 
     let username_ok = payload.username.trim() == state.config.admin_username;
-    let password_ok = auth::verify_password(&payload.password, &state.admin_password_hash);
+    let current_hash = state.admin_password_hash.read().clone();
+    let password_ok = auth::verify_password(&payload.password, &current_hash);
 
     if !username_ok || !password_ok {
         state.login_limiter.lock().record_failure(&client_key);

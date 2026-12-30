@@ -9,9 +9,10 @@ const state = {
   user: null,
   route: 'posts',
   editingPostId: null,
-  postsQuery: { status: '', tag: '', q: '', page: 1, per_page: 20 },
+  postsQuery: { status: '', kind: '', tag: '', q: '', page: 1, per_page: 20 },
   editorInstance: null,
   previewTimer: null,
+  draftSaveTimer: null,
   recompileTimer: null,
   dirty: false,
   lastHash: window.location.hash || '#/posts',
@@ -66,6 +67,57 @@ function formatDate(iso) {
   if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16).replace('T', ' ');
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function toLocalDatetimeInput(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fromLocalDatetimeInput(val) {
+  if (!val || !String(val).trim()) return null;
+  const d = new Date(String(val).trim());
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString();
+}
+
+function getPublicUrl(slug, kind) {
+  const encoded = encodeURIComponent(slug || '');
+  return kind === 'page' ? `/${encoded}` : `/posts/${encoded}`;
+}
+
+function isScheduledPost(p) {
+  if (!p || p.status !== 'published' || !p.published_at) return false;
+  const t = new Date(p.published_at).getTime();
+  return !Number.isNaN(t) && t > Date.now();
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {}
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-9999px';
+  ta.style.left = '-9999px';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {}
+  document.body.removeChild(ta);
+  return ok;
 }
 
 function toggleTheme() {
@@ -150,6 +202,10 @@ function cleanupActiveView() {
   if (state.previewTimer) {
     window.clearTimeout(state.previewTimer);
     state.previewTimer = null;
+  }
+  if (state.draftSaveTimer) {
+    window.clearTimeout(state.draftSaveTimer);
+    state.draftSaveTimer = null;
   }
   if (state.recompileTimer) {
     window.clearTimeout(state.recompileTimer);
@@ -352,6 +408,24 @@ function createTextareaEditor(host, { value, placeholder, onChange, onSave }) {
       ta.focus();
       onChange?.(ta.value);
     },
+    jumpTo: (line, column = 1) => {
+      const targetLine = Math.max(1, Number(line) || 1);
+      const targetCol = Math.max(1, Number(column) || 1);
+      const lines = ta.value.split('\n');
+      const clampedLine = Math.min(targetLine, lines.length);
+      let offset = 0;
+      for (let i = 0; i < clampedLine - 1; i++) {
+        offset += lines[i].length + 1;
+      }
+      const lineText = lines[clampedLine - 1] || '';
+      const colOffset = Math.min(targetCol - 1, lineText.length);
+      const pos = offset + colOffset;
+      ta.focus();
+      ta.setSelectionRange(pos, pos);
+      const cs = window.getComputedStyle(ta);
+      const lh = parseFloat(cs.lineHeight) || 20;
+      ta.scrollTop = Math.max(0, (clampedLine - 1) * lh - ta.clientHeight * 0.35);
+    },
     destroy: () => { ta.remove(); },
   };
 }
@@ -365,6 +439,7 @@ function createCodeEditor(host, { value, placeholder, onChange, onSave, enableUp
     getValue: () => active.getValue(),
     setValue: (v) => active.setValue(v),
     insertAtCursor: (text) => active.insertAtCursor(text),
+    jumpTo: (line, column) => active.jumpTo?.(line, column),
     destroy: () => {
       destroyed = true;
       active.destroy();
@@ -459,6 +534,18 @@ function createCodeEditor(host, { value, placeholder, onChange, onSave, enableUp
             view.dispatch({
               changes: { from: range.from, to: range.to, insert: text },
               selection: { anchor: range.from + text.length },
+            });
+            view.focus();
+          },
+          jumpTo: (line, column = 1) => {
+            const doc = view.state.doc;
+            const clampedLine = Math.max(1, Math.min(Number(line) || 1, doc.lines));
+            const lineInfo = doc.line(clampedLine);
+            const colOffset = Math.max(0, Math.min((Number(column) || 1) - 1, lineInfo.length));
+            const pos = lineInfo.from + colOffset;
+            view.dispatch({
+              selection: { anchor: pos },
+              effects: cmView.EditorView.scrollIntoView(pos, { y: 'center' }),
             });
             view.focus();
           },
@@ -621,12 +708,20 @@ async function renderPostsView() {
     <div class="view-header">
       <div>
         <h1 class="view-title">文章管理</h1>
-        <p class="view-subtitle">创建、编辑、筛选与发布你的 Typst 博客文章。</p>
+        <p class="view-subtitle">创建、编辑、筛选与发布你的 Typst 博客文章与独立页面。</p>
       </div>
-      <a class="btn btn-primary" href="#/posts/new">+ 新建文章</a>
+      <div class="view-header-actions">
+        <a class="btn" href="/api/admin/export" download>导出备份</a>
+        <a class="btn btn-primary" href="#/posts/new">+ 新建文章</a>
+      </div>
     </div>
     <div class="panel">
       <div class="filter-bar">
+        <select class="select" id="filter-kind" aria-label="按类型筛选">
+          <option value=""${q.kind === '' ? ' selected' : ''}>全部类型</option>
+          <option value="post"${q.kind === 'post' ? ' selected' : ''}>文章</option>
+          <option value="page"${q.kind === 'page' ? ' selected' : ''}>独立页面</option>
+        </select>
         <select class="select" id="filter-status" aria-label="按状态筛选">
           <option value=""${q.status === '' ? ' selected' : ''}>全部状态</option>
           <option value="published"${q.status === 'published' ? ' selected' : ''}>已发布</option>
@@ -662,6 +757,7 @@ async function renderPostsView() {
   async function loadPosts() {
     tbody.innerHTML = '<tr><td colspan="5" class="empty-row">加载中…</td></tr>';
     const params = new URLSearchParams();
+    if (q.kind) params.set('kind', q.kind);
     if (q.status) params.set('status', q.status);
     if (q.tag) params.set('tag', q.tag);
     if (q.q) params.set('q', q.q);
@@ -682,22 +778,38 @@ async function renderPostsView() {
           const tags = Array.isArray(p.tags)
             ? p.tags.map((t) => (typeof t === 'string' ? t : t.name)).join(', ')
             : '';
-          const statusClass = p.status === 'published' ? 'status-published' : 'status-draft';
-          const statusLabel = p.status === 'published' ? '已发布' : '草稿';
+          const isPage = p.kind === 'page';
+          const isPinned = Boolean(p.pinned);
+          const scheduled = isScheduledPost(p);
+          const statusClass = scheduled
+            ? 'status-scheduled'
+            : (p.status === 'published' ? 'status-published' : 'status-draft');
+          const statusLabel = scheduled
+            ? '定时发布'
+            : (p.status === 'published' ? '已发布' : '草稿');
+          const publicUrl = getPublicUrl(p.slug, p.kind);
+          const slugPath = isPage ? `/${p.slug}` : `/posts/${p.slug}`;
           return `
             <tr>
               <td>
-                <div class="post-row-title" data-edit="${esc(p.id)}">${esc(p.title)}</div>
-                <div class="post-row-slug">/${esc(p.slug)}</div>
+                <div class="post-row-title-line">
+                  <span class="post-row-title" data-edit="${esc(p.id)}">${esc(p.title)}</span>
+                  ${isPage ? '<span class="mini-badge mini-badge-page">页面</span>' : ''}
+                  ${isPinned ? '<span class="mini-badge mini-badge-pin">置顶</span>' : ''}
+                </div>
+                <div class="post-row-slug">${esc(slugPath)}</div>
               </td>
-              <td><span class="status-badge ${statusClass}">${statusLabel}</span></td>
+              <td>
+                <span class="status-badge ${statusClass}">${statusLabel}</span>
+                ${scheduled ? `<div class="status-subtext">${esc(formatDate(p.published_at))}</div>` : ''}
+              </td>
               <td>${tags ? esc(tags) : '<span style="color:var(--admin-text-muted)">—</span>'}</td>
               <td style="font-variant-numeric:tabular-nums;">${esc(formatDate(p.updated_at || p.published_at || p.created_at))}</td>
               <td>
                 <div class="row-actions">
                   <button class="btn btn-sm" type="button" data-edit="${esc(p.id)}">编辑</button>
-                  ${p.status === 'published'
-                    ? `<a class="btn btn-sm btn-ghost" href="/posts/${encodeURIComponent(p.slug)}" target="_blank" rel="noopener">预览</a>`
+                  ${p.status === 'published' && !scheduled
+                    ? `<a class="btn btn-sm btn-ghost" href="${publicUrl}" target="_blank" rel="noopener">预览</a>`
                     : ''}
                   <button class="btn btn-sm btn-danger" type="button" data-delete="${esc(p.id)}" data-title="${esc(p.title)}">删除</button>
                 </div>
@@ -713,10 +825,10 @@ async function renderPostsView() {
           el.addEventListener('click', async () => {
             const id = el.getAttribute('data-delete');
             const title = el.getAttribute('data-title');
-            if (!window.confirm(`确定要删除文章《${title}》吗？此操作不可恢复。`)) return;
+            if (!window.confirm(`确定要删除《${title}》吗？此操作不可恢复。`)) return;
             try {
               await apiFetch(`/api/admin/posts/${encodeURIComponent(id)}`, { method: 'DELETE' });
-              toast('文章已删除', 'success');
+              toast('内容已删除', 'success');
               loadPosts();
             } catch (err) {
               toast(`删除失败：${err.message}`, 'error');
@@ -742,6 +854,7 @@ async function renderPostsView() {
   }
 
   const applyFilter = () => {
+    q.kind = view.querySelector('#filter-kind').value;
     q.status = view.querySelector('#filter-status').value;
     q.tag = view.querySelector('#filter-tag').value.trim();
     q.q = view.querySelector('#filter-q').value.trim();
@@ -749,6 +862,7 @@ async function renderPostsView() {
     loadPosts();
   };
 
+  view.querySelector('#filter-kind').addEventListener('change', applyFilter);
   view.querySelector('#filter-status').addEventListener('change', applyFilter);
   view.querySelector('#filter-apply').addEventListener('click', applyFilter);
   view.querySelector('#filter-q').addEventListener('keydown', (e) => { if (e.key === 'Enter') applyFilter(); });
@@ -761,6 +875,15 @@ async function renderPostsView() {
 // Split-Screen Post Editor View
 // ---------------------------------------------------------------------------
 
+const QUICK_SNIPPETS = {
+  callout: '\n#callout(kind: "note", title: "提示")[\n  在这里编写提示内容。\n]\n',
+  pic: '\n#pic("https://example.com/image.png", alt: "图片说明", caption: "图注")\n',
+  frame: '\n#frame[\n  #rect(width: 100%, inset: 12pt, radius: 6pt, stroke: 0.8pt + luma(160))[\n    在这里绘制 Typst 矢量图形\n  ]\n]\n',
+  math: '\n$\n  f(x) = integral_(-infinity)^(infinity) hat(f)(xi) e^(2 pi i xi x) d xi\n$\n',
+  code: '\n```rust\nfn main() {\n  println!("Hello, TyPress!");\n}\n```\n',
+  table: '\n#table(\n  columns: (auto, 1fr, 1fr),\n  [*列 1*], [*列 2*], [*列 3*],\n  [内容 A], [内容 B], [内容 C],\n)\n',
+};
+
 async function renderEditorView(postId = null) {
   cleanupActiveView();
   state.editingPostId = postId;
@@ -771,7 +894,11 @@ async function renderEditorView(postId = null) {
     summary: '',
     source_typ: '= 新文章\n\n在这里开始使用 Typst 写作。\n\n$ E = m c^2 $\n',
     status: 'draft',
+    kind: 'post',
+    pinned: false,
     allow_pdf: true,
+    allow_source: false,
+    published_at: null,
     tags: [],
   };
 
@@ -782,7 +909,11 @@ async function renderEditorView(postId = null) {
       post = {
         ...post,
         ...loaded,
+        kind: loaded.kind === 'page' ? 'page' : 'post',
+        pinned: Boolean(loaded.pinned),
         allow_pdf: loaded.allow_pdf !== false && loaded.allow_pdf !== 0,
+        allow_source: Boolean(loaded.allow_source),
+        published_at: loaded.published_at || null,
       };
     } catch (err) {
       if (err.message !== 'Unauthorized') {
@@ -801,21 +932,21 @@ async function renderEditorView(postId = null) {
     <div class="editor-topbar">
       <div class="editor-topbar-left">
         <a class="btn btn-sm btn-ghost" href="#/posts">← 返回列表</a>
-        <strong id="editor-heading">${postId ? '编辑文章' : '新建文章'}</strong>
+        <strong id="editor-heading">${postId ? (post.kind === 'page' ? '编辑独立页面' : '编辑文章') : '新建文章'}</strong>
         <span class="editor-save-state" id="save-state"></span>
       </div>
       <div class="editor-topbar-right">
-        <label class="checkbox-label">
-          <input type="checkbox" id="post-allow-pdf"${post.allow_pdf ? ' checked' : ''}>
-          允许导出 PDF
-        </label>
+        <button type="button" class="btn btn-sm" id="btn-revisions"${postId ? '' : ' hidden'}>历史版本</button>
+        <button type="button" class="btn btn-sm" id="btn-share-preview"${postId ? '' : ' hidden'}>私密分享</button>
         <button type="button" class="btn btn-sm" id="btn-preview-pdf">预览 PDF</button>
         ${postId && post.status === 'published' && post.slug
-          ? `<a class="btn btn-sm" id="btn-view-public" href="/posts/${encodeURIComponent(post.slug)}" target="_blank" rel="noopener">查看前台 ↗</a>`
+          ? `<a class="btn btn-sm" id="btn-view-public" href="${getPublicUrl(post.slug, post.kind)}" target="_blank" rel="noopener">查看前台 ↗</a>`
           : ''}
         <button type="button" class="btn btn-primary btn-sm" id="btn-save-post">保存 (Ctrl+S)</button>
       </div>
     </div>
+
+    <div id="draft-recovery-slot"></div>
 
     <div class="editor-meta-strip">
       <div class="field">
@@ -830,16 +961,41 @@ async function renderEditorView(postId = null) {
         <label for="post-tags">标签（逗号分隔）</label>
         <input class="input" id="post-tags" type="text" placeholder="typst, rust, notes" value="${esc(tagsStr)}">
       </div>
-      <div class="field" style="min-width:110px;">
+      <div class="field">
+        <label for="post-kind">类型</label>
+        <select class="select" id="post-kind">
+          <option value="post"${post.kind !== 'page' ? ' selected' : ''}>文章</option>
+          <option value="page"${post.kind === 'page' ? ' selected' : ''}>独立页面</option>
+        </select>
+      </div>
+      <div class="field">
         <label for="post-status">状态</label>
         <select class="select" id="post-status">
           <option value="draft"${post.status === 'draft' ? ' selected' : ''}>草稿</option>
           <option value="published"${post.status === 'published' ? ' selected' : ''}>已发布</option>
         </select>
       </div>
+      <div class="field">
+        <label for="post-published-at" title="留空使用当前时间；设为未来时间可定时发布">发布时间（可选）</label>
+        <input class="input" id="post-published-at" type="datetime-local" value="${esc(toLocalDatetimeInput(post.published_at))}">
+      </div>
     </div>
     <div class="editor-summary-row">
       <input class="input" id="post-summary" type="text" placeholder="简短摘要（用于首页列表与 RSS 描述）" value="${esc(post.summary || '')}">
+      <div class="editor-flags">
+        <label class="checkbox-label">
+          <input type="checkbox" id="post-pinned"${post.pinned ? ' checked' : ''}>
+          置顶
+        </label>
+        <label class="checkbox-label">
+          <input type="checkbox" id="post-allow-pdf"${post.allow_pdf ? ' checked' : ''}>
+          允许导出 PDF
+        </label>
+        <label class="checkbox-label">
+          <input type="checkbox" id="post-allow-source"${post.allow_source ? ' checked' : ''}>
+          允许源码 .typ
+        </label>
+      </div>
     </div>
 
     <div class="editor-split">
@@ -848,9 +1004,19 @@ async function renderEditorView(postId = null) {
           <span>Typst 源码 · <span id="editor-engine-label">textarea</span></span>
           <div class="editor-pane-tools">
             <span id="upload-status" style="color:var(--admin-accent);font-weight:500;"></span>
+            <input type="file" id="typ-file-input" accept=".typ,text/plain" hidden>
             <input type="file" id="image-file-input" accept="image/*" multiple hidden>
-            <button type="button" class="btn btn-sm" id="btn-upload-image">插入图片</button>
+            <button type="button" class="btn btn-sm" id="btn-import-typ">导入 .typ</button>
+            <button type="button" class="btn btn-sm" id="btn-upload-image">上传图片</button>
           </div>
+        </div>
+        <div class="editor-quick-bar" aria-label="快捷插入">
+          <button type="button" class="btn btn-xs" data-insert="callout">Callout</button>
+          <button type="button" class="btn btn-xs" data-insert="pic">图片</button>
+          <button type="button" class="btn btn-xs" data-insert="frame">SVG 框</button>
+          <button type="button" class="btn btn-xs" data-insert="math">公式块</button>
+          <button type="button" class="btn btn-xs" data-insert="code">代码块</button>
+          <button type="button" class="btn btn-xs" data-insert="table">表格</button>
         </div>
         <div class="editor-host" id="source-editor-host"></div>
       </section>
@@ -871,30 +1037,116 @@ async function renderEditorView(postId = null) {
         <span class="diag-ok">编译正常</span>
       </div>
     </div>
+
+    <dialog id="revisions-dialog" class="admin-modal admin-modal-wide" aria-label="历史版本">
+      <div class="admin-modal-box">
+        <div class="admin-modal-header">
+          <h2 class="admin-modal-title">文章历史版本</h2>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-close-revisions">关闭</button>
+        </div>
+        <div id="revisions-body" class="revisions-layout">
+          <div class="empty-row">正在加载…</div>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="share-dialog" class="admin-modal" aria-label="私密草稿预览分享">
+      <div class="admin-modal-box">
+        <div class="admin-modal-header">
+          <h2 class="admin-modal-title">私密预览分享</h2>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-close-share">关闭</button>
+        </div>
+        <div class="admin-modal-body" id="share-body">
+          <p class="field-hint" style="margin:0 0 12px;">生成有时效的私密链接，无需登录即可预览草稿或定时发布的文章（自动标记 noindex）。</p>
+          <div class="share-create-row">
+            <select class="select" id="share-ttl" aria-label="有效期">
+              <option value="24">有效期 24 小时</option>
+              <option value="72" selected>有效期 72 小时</option>
+              <option value="168">有效期 7 天</option>
+            </select>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-create-share-token">生成预览链接</button>
+          </div>
+          <div id="share-new-link-slot"></div>
+          <div style="font-size:12px;font-weight:600;color:var(--admin-text-secondary);margin-bottom:6px;">有效链接</div>
+          <div id="share-tokens-slot" class="field-hint">正在加载…</div>
+        </div>
+        <div class="admin-modal-footer">
+          <button type="button" class="btn btn-sm btn-danger" id="btn-revoke-share-tokens">撤销全部链接</button>
+          <button type="button" class="btn btn-sm" id="btn-close-share-footer">完成</button>
+        </div>
+      </div>
+    </dialog>
   `, { fullscreen: true });
 
   const editorHeadingEl = view.querySelector('#editor-heading');
   const topbarRightEl = view.querySelector('.editor-topbar-right');
   const saveBtnEl = view.querySelector('#btn-save-post');
   const saveStateEl = view.querySelector('#save-state');
+  const draftRecoverySlot = view.querySelector('#draft-recovery-slot');
+  const revisionsBtnEl = view.querySelector('#btn-revisions');
+  const shareBtnEl = view.querySelector('#btn-share-preview');
   const titleEl = view.querySelector('#post-title');
   const slugEl = view.querySelector('#post-slug');
   const tagsEl = view.querySelector('#post-tags');
+  const kindEl = view.querySelector('#post-kind');
   const statusEl = view.querySelector('#post-status');
+  const publishedAtEl = view.querySelector('#post-published-at');
   const summaryEl = view.querySelector('#post-summary');
+  const pinnedEl = view.querySelector('#post-pinned');
   const allowPdfEl = view.querySelector('#post-allow-pdf');
+  const allowSourceEl = view.querySelector('#post-allow-source');
   const previewOutEl = view.querySelector('#preview-output');
   const previewStatusEl = view.querySelector('#preview-status');
   const diagBarEl = view.querySelector('#diagnostics-bar');
   const uploadStatusEl = view.querySelector('#upload-status');
   const engineLabelEl = view.querySelector('#editor-engine-label');
   const sourceHost = view.querySelector('#source-editor-host');
+  const revisionsDialog = view.querySelector('#revisions-dialog');
+  const revisionsBody = view.querySelector('#revisions-body');
+  const shareDialog = view.querySelector('#share-dialog');
+  const shareNewSlot = view.querySelector('#share-new-link-slot');
+  const shareTokensSlot = view.querySelector('#share-tokens-slot');
 
-  function syncPublicViewLink(slug, status) {
+  let publishedAtTouched = false;
+  let slugTouched = Boolean(postId || post.slug);
+
+  function getDraftKey(id = state.editingPostId) {
+    return `typress-draft:${id || 'new'}`;
+  }
+
+  function clearLocalDraft(id = state.editingPostId) {
+    try {
+      localStorage.removeItem(getDraftKey(id));
+      localStorage.removeItem('typress-draft:new');
+    } catch {}
+    if (draftRecoverySlot) draftRecoverySlot.innerHTML = '';
+  }
+
+  function saveLocalDraftNow() {
+    if (!titleEl.isConnected) return;
+    try {
+      const payload = {
+        title: titleEl.value,
+        slug: slugEl.value,
+        summary: summaryEl.value,
+        tags: tagsEl.value,
+        source_typ: state.editorInstance ? state.editorInstance.getValue() : post.source_typ,
+        savedAt: new Date().toISOString(),
+      };
+      localStorage.setItem(getDraftKey(), JSON.stringify(payload));
+    } catch {}
+  }
+
+  function scheduleDraftSave() {
+    if (state.draftSaveTimer) window.clearTimeout(state.draftSaveTimer);
+    state.draftSaveTimer = window.setTimeout(saveLocalDraftNow, 800);
+  }
+
+  function syncPublicViewLink(slug, status, kind) {
     let link = view.querySelector('#btn-view-public');
     const shouldShow = Boolean(state.editingPostId && slug && status === 'published');
     if (shouldShow) {
-      const href = `/posts/${encodeURIComponent(slug)}`;
+      const href = getPublicUrl(slug, kind);
       if (!link) {
         link = document.createElement('a');
         link.id = 'btn-view-public';
@@ -911,7 +1163,25 @@ async function renderEditorView(postId = null) {
     }
   }
 
-  let slugTouched = Boolean(postId || post.slug);
+  function getEffectivePublishedAt() {
+    return publishedAtTouched
+      ? fromLocalDatetimeInput(publishedAtEl.value)
+      : (post.published_at || null);
+  }
+
+  function getParsedTags() {
+    return tagsEl.value
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function markDirty() {
+    state.dirty = true;
+    if (saveStateEl) saveStateEl.textContent = '未保存更改';
+    scheduleDraftSave();
+  }
+
   slugEl.addEventListener('input', () => { slugTouched = true; markDirty(); });
   titleEl.addEventListener('input', () => {
     if (!slugTouched) slugEl.value = slugify(titleEl.value);
@@ -919,16 +1189,29 @@ async function renderEditorView(postId = null) {
     schedulePreview();
   });
   [tagsEl, summaryEl].forEach((el) => {
-    el.addEventListener('input', markDirty);
+    el.addEventListener('input', () => {
+      markDirty();
+      schedulePreview();
+    });
   });
-  [tagsEl, statusEl, summaryEl, allowPdfEl].forEach((el) => {
-    el.addEventListener('change', markDirty);
+  publishedAtEl.addEventListener('input', () => {
+    publishedAtTouched = true;
+    markDirty();
+    schedulePreview();
   });
-
-  function markDirty() {
-    state.dirty = true;
-    if (saveStateEl) saveStateEl.textContent = '未保存更改';
-  }
+  publishedAtEl.addEventListener('change', () => {
+    publishedAtTouched = true;
+    markDirty();
+    schedulePreview();
+  });
+  [kindEl, statusEl, pinnedEl, allowPdfEl, allowSourceEl].forEach((el) => {
+    el.addEventListener('change', () => {
+      if (el === kindEl && editorHeadingEl && state.editingPostId) {
+        editorHeadingEl.textContent = kindEl.value === 'page' ? '编辑独立页面' : '编辑文章';
+      }
+      markDirty();
+    });
+  });
 
   function renderDiagnostics(diagnostics = [], ok = true) {
     if (!diagnostics.length) {
@@ -944,16 +1227,42 @@ async function renderEditorView(postId = null) {
         </span>
       </div>
       <ul class="diag-list">
-        ${diagnostics.map((d) => `
-          <li class="diag-item ${d.severity === 'error' ? 'is-error' : 'is-warning'}">
-            <div><strong>[${esc(d.severity)}]</strong> ${esc(d.file || 'post.typ')}:${esc(d.line ?? '?')}:${esc(d.column ?? '?')} — ${esc(d.message)}</div>
-            ${Array.isArray(d.hints) && d.hints.length
-              ? d.hints.map((h) => `<div class="diag-hint">提示：${esc(h)}</div>`).join('')
-              : ''}
-          </li>
-        `).join('')}
+        ${diagnostics.map((d) => {
+          const fileName = d.file || 'post.typ';
+          const lineNum = Number(d.line);
+          const colNum = Number(d.column) || 1;
+          const canJump = fileName === 'post.typ' && Number.isInteger(lineNum) && lineNum >= 1;
+          return `
+            <li class="diag-item ${d.severity === 'error' ? 'is-error' : 'is-warning'}${canJump ? ' is-clickable' : ''}"${canJump ? ` data-jump-line="${lineNum}" data-jump-col="${colNum}" tabindex="0" role="button" title="点击跳转到第 ${lineNum} 行第 ${colNum} 列"` : ''}>
+              <div>
+                <strong>[${esc(d.severity)}]</strong> ${esc(fileName)}:${esc(d.line ?? '?')}:${esc(d.column ?? '?')} — ${esc(d.message)}
+                ${canJump ? '<span class="diag-jump-hint">点击跳转 ↗</span>' : ''}
+              </div>
+              ${Array.isArray(d.hints) && d.hints.length
+                ? d.hints.map((h) => `<div class="diag-hint">提示：${esc(h)}</div>`).join('')
+                : ''}
+            </li>
+          `;
+        }).join('')}
       </ul>
     `;
+
+    diagBarEl.querySelectorAll('.diag-item.is-clickable').forEach((itemEl) => {
+      const jump = () => {
+        const line = parseInt(itemEl.getAttribute('data-jump-line'), 10);
+        const col = parseInt(itemEl.getAttribute('data-jump-col'), 10) || 1;
+        if (!Number.isNaN(line) && state.editorInstance?.jumpTo) {
+          state.editorInstance.jumpTo(line, col);
+        }
+      };
+      itemEl.addEventListener('click', jump);
+      itemEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          jump();
+        }
+      });
+    });
   }
 
   let previewSeq = 0;
@@ -966,6 +1275,9 @@ async function renderEditorView(postId = null) {
         method: 'POST',
         json: {
           title: titleEl.value.trim() || 'Untitled',
+          summary: summaryEl.value.trim(),
+          tags: getParsedTags(),
+          published_at: getEffectivePublishedAt(),
           source_typ,
           template_code: null,
         },
@@ -1000,17 +1312,19 @@ async function renderEditorView(postId = null) {
     }
     const slug = slugEl.value.trim() || slugify(title);
     slugEl.value = slug;
-    const tags = tagsEl.value
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const tags = getParsedTags();
+    const kind = kindEl.value === 'page' ? 'page' : 'post';
     const payload = {
       title,
       slug,
       summary: summaryEl.value.trim(),
       source_typ: state.editorInstance ? state.editorInstance.getValue() : post.source_typ,
       status: statusEl.value,
+      kind,
+      pinned: pinnedEl.checked,
       allow_pdf: allowPdfEl.checked,
+      allow_source: allowSourceEl.checked,
+      published_at: getEffectivePublishedAt(),
       tags,
     };
 
@@ -1029,23 +1343,39 @@ async function renderEditorView(postId = null) {
           json: payload,
         });
       }
-      if (!state.editingPostId && saved && saved.id) {
-        state.editingPostId = saved.id;
-        const nextHash = `#/posts/${encodeURIComponent(saved.id)}`;
+      const savedPost = saved?.post || saved;
+      if (!state.editingPostId && savedPost && savedPost.id) {
+        state.editingPostId = savedPost.id;
+        const nextHash = `#/posts/${encodeURIComponent(savedPost.id)}`;
         window.history.replaceState(null, '', nextHash);
         state.lastHash = nextHash;
       }
-      if (editorHeadingEl && state.editingPostId) {
-        editorHeadingEl.textContent = '编辑文章';
+      if (state.editingPostId) {
+        if (editorHeadingEl) {
+          editorHeadingEl.textContent = kind === 'page' ? '编辑独立页面' : '编辑文章';
+        }
+        if (revisionsBtnEl) revisionsBtnEl.hidden = false;
+        if (shareBtnEl) shareBtnEl.hidden = false;
       }
-      const resolvedSlug = (saved && typeof saved.slug === 'string' && saved.slug)
-        ? saved.slug
-        : (saved?.post?.slug || slug);
+      const resolvedSlug = (savedPost && typeof savedPost.slug === 'string' && savedPost.slug)
+        ? savedPost.slug
+        : slug;
       if (resolvedSlug) {
         slugEl.value = resolvedSlug;
         slugTouched = true;
       }
-      syncPublicViewLink(resolvedSlug, statusEl.value);
+      if (savedPost && 'published_at' in savedPost) {
+        post.published_at = savedPost.published_at || null;
+        publishedAtEl.value = toLocalDatetimeInput(post.published_at);
+        publishedAtTouched = false;
+      }
+      syncPublicViewLink(resolvedSlug, statusEl.value, kind);
+
+      if (state.draftSaveTimer) {
+        window.clearTimeout(state.draftSaveTimer);
+        state.draftSaveTimer = null;
+      }
+      clearLocalDraft(state.editingPostId);
 
       const diagnostics = Array.isArray(saved?.diagnostics) ? saved.diagnostics : [];
       const compiledOk = saved?.compiled_ok !== false && !diagnostics.some((d) => d.severity === 'error');
@@ -1054,7 +1384,7 @@ async function renderEditorView(postId = null) {
         ? `已保存于 ${new Date().toLocaleTimeString()}`
         : `已保存（存在编译错误）· ${new Date().toLocaleTimeString()}`;
       if (compiledOk) {
-        toast('文章已保存', 'success');
+        toast('已保存', 'success');
       } else {
         toast('草稿已保存（存在编译错误）', 'warning', 4500);
       }
@@ -1082,6 +1412,9 @@ async function renderEditorView(postId = null) {
         responseType: 'blob',
         json: {
           title: titleEl.value.trim() || 'Untitled',
+          summary: summaryEl.value.trim(),
+          tags: getParsedTags(),
+          published_at: getEffectivePublishedAt(),
           source_typ: state.editorInstance ? state.editorInstance.getValue() : post.source_typ,
           template_code: null,
         },
@@ -1097,8 +1430,290 @@ async function renderEditorView(postId = null) {
     }
   }
 
+  // Revisions Modal
+  async function openRevisionsModal() {
+    if (!state.editingPostId || !revisionsDialog) return;
+    if (typeof revisionsDialog.showModal === 'function' && !revisionsDialog.open) {
+      revisionsDialog.showModal();
+    }
+    revisionsBody.innerHTML = '<div class="empty-row" style="grid-column:1 / -1;">正在加载历史版本…</div>';
+    try {
+      const res = await apiFetch(`/api/admin/posts/${encodeURIComponent(state.editingPostId)}/revisions`);
+      const list = Array.isArray(res) ? res : (res?.revisions || []);
+      if (!list.length) {
+        revisionsBody.innerHTML = '<div class="empty-row" style="grid-column:1 / -1;">暂无历史版本快照（编辑并保存正文、标题或摘要后会自动生成快照）。</div>';
+        return;
+      }
+
+      revisionsBody.innerHTML = `
+        <ul class="revisions-list" id="revisions-list">
+          ${list.map((rev, idx) => `
+            <li>
+              <button type="button" class="revision-item${idx === 0 ? ' is-active' : ''}" data-rev-id="${esc(rev.id)}">
+                <span class="revision-item-title">#${esc(rev.id)} · ${esc(rev.title || '无标题')}</span>
+                <span class="revision-item-meta">${esc(formatDate(rev.created_at))} · ${esc(rev.source_len ?? 0)} 字符</span>
+              </button>
+            </li>
+          `).join('')}
+        </ul>
+        <div class="revision-preview-pane" id="revision-preview-pane">
+          <div class="empty-row">请选择一个历史版本查看内容</div>
+        </div>
+      `;
+
+      const listEl = revisionsBody.querySelector('#revisions-list');
+      const detailPane = revisionsBody.querySelector('#revision-preview-pane');
+
+      async function loadRevisionDetail(revId) {
+        detailPane.innerHTML = '<div class="empty-row">正在加载版本详情…</div>';
+        try {
+          const rev = await apiFetch(`/api/admin/posts/${encodeURIComponent(state.editingPostId)}/revisions/${encodeURIComponent(revId)}`);
+          detailPane.innerHTML = `
+            <div class="revision-preview-meta">
+              <div>
+                <strong>#${esc(rev.id)} · ${esc(rev.title)}</strong>
+                <div class="field-hint">Slug: ${esc(rev.slug)} · 状态: ${esc(rev.status)} · ${esc(formatDate(rev.created_at))}</div>
+                ${rev.summary ? `<div class="field-hint">摘要: ${esc(rev.summary)}</div>` : ''}
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-restore-revision" data-rev-id="${esc(rev.id)}">恢复此版本</button>
+            </div>
+            <pre class="revision-source-pre">${esc(rev.source_typ || '')}</pre>
+          `;
+
+          detailPane.querySelector('#btn-restore-revision')?.addEventListener('click', async (e) => {
+            const btn = e.currentTarget;
+            if (!window.confirm(`确定恢复至版本 #${rev.id}？（当前内容会自动保存为一条新的历史快照）`)) return;
+            btn.disabled = true;
+            btn.textContent = '恢复中…';
+            try {
+              const restored = await apiFetch(`/api/admin/posts/${encodeURIComponent(state.editingPostId)}/revisions/${encodeURIComponent(rev.id)}/restore`, {
+                method: 'POST',
+              });
+              const rp = restored?.post || restored;
+              if (rp) {
+                titleEl.value = rp.title ?? titleEl.value;
+                if (rp.slug) {
+                  slugEl.value = rp.slug;
+                  slugTouched = true;
+                }
+                summaryEl.value = rp.summary ?? '';
+                if (rp.status) statusEl.value = rp.status;
+                if (rp.kind) kindEl.value = rp.kind === 'page' ? 'page' : 'post';
+                if (typeof rp.source_typ === 'string' && state.editorInstance) {
+                  state.editorInstance.setValue(rp.source_typ);
+                }
+                if ('published_at' in rp) {
+                  post.published_at = rp.published_at || null;
+                  publishedAtEl.value = toLocalDatetimeInput(post.published_at);
+                  publishedAtTouched = false;
+                }
+                syncPublicViewLink(slugEl.value, statusEl.value, kindEl.value);
+              }
+              if (state.draftSaveTimer) {
+                window.clearTimeout(state.draftSaveTimer);
+                state.draftSaveTimer = null;
+              }
+              clearLocalDraft(state.editingPostId);
+              state.dirty = false;
+              if (saveStateEl) saveStateEl.textContent = `已恢复自版本 #${rev.id}`;
+              if (Array.isArray(restored?.diagnostics)) {
+                renderDiagnostics(restored.diagnostics, restored.ok !== false);
+              }
+              if (revisionsDialog.open) revisionsDialog.close();
+              toast(`已恢复历史版本 #${rev.id}`, 'success');
+              runPreview();
+            } catch (err) {
+              toast(`恢复版本失败：${err.message}`, 'error');
+              btn.disabled = false;
+              btn.textContent = '恢复此版本';
+            }
+          });
+        } catch (err) {
+          detailPane.innerHTML = `<div class="empty-row" style="color:var(--admin-danger);">加载失败：${esc(err.message)}</div>`;
+        }
+      }
+
+      listEl.querySelectorAll('.revision-item').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          listEl.querySelectorAll('.revision-item').forEach((b) => b.classList.remove('is-active'));
+          btn.classList.add('is-active');
+          loadRevisionDetail(btn.getAttribute('data-rev-id'));
+        });
+      });
+
+      loadRevisionDetail(list[0].id);
+    } catch (err) {
+      revisionsBody.innerHTML = `<div class="empty-row" style="grid-column:1 / -1;color:var(--admin-danger);">加载失败：${esc(err.message)}</div>`;
+    }
+  }
+
+  // Private Preview Share Modal
+  async function refreshShareTokens() {
+    if (!state.editingPostId || !shareTokensSlot) return;
+    shareTokensSlot.innerHTML = '<div class="field-hint">正在加载…</div>';
+    try {
+      const res = await apiFetch(`/api/admin/posts/${encodeURIComponent(state.editingPostId)}/preview-token`);
+      const tokens = Array.isArray(res) ? res : (res?.tokens || []);
+      if (!tokens.length) {
+        shareTokensSlot.innerHTML = '<div class="field-hint">当前没有有效的私密预览链接。</div>';
+        return;
+      }
+      shareTokensSlot.innerHTML = `
+        <ul class="share-token-list">
+          ${tokens.map((t) => {
+            const fullUrl = `${window.location.origin}${t.url || `/preview/${t.token}`}`;
+            return `
+              <li class="share-token-item">
+                <div style="min-width:0;flex:1;">
+                  <div class="share-token-url">${esc(fullUrl)}</div>
+                  <div class="share-token-meta">到期：${esc(formatDate(t.expires_at))}</div>
+                </div>
+                <button type="button" class="btn btn-sm" data-copy-url="${esc(fullUrl)}">复制链接</button>
+              </li>
+            `;
+          }).join('')}
+        </ul>
+      `;
+      shareTokensSlot.querySelectorAll('[data-copy-url]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const ok = await copyTextToClipboard(btn.getAttribute('data-copy-url') || '');
+          toast(ok ? '预览链接已复制' : '复制失败，请手动复制', ok ? 'success' : 'error');
+        });
+      });
+    } catch (err) {
+      shareTokensSlot.innerHTML = `<div style="color:var(--admin-danger);font-size:12.5px;">加载失败：${esc(err.message)}</div>`;
+    }
+  }
+
+  async function openShareModal() {
+    if (!state.editingPostId || !shareDialog) return;
+    if (shareNewSlot) shareNewSlot.innerHTML = '';
+    if (typeof shareDialog.showModal === 'function' && !shareDialog.open) {
+      shareDialog.showModal();
+    }
+    await refreshShareTokens();
+  }
+
+  revisionsBtnEl?.addEventListener('click', openRevisionsModal);
+  view.querySelector('#btn-close-revisions')?.addEventListener('click', () => {
+    if (revisionsDialog?.open) revisionsDialog.close();
+  });
+  revisionsDialog?.addEventListener('click', (e) => {
+    if (e.target === revisionsDialog) revisionsDialog.close();
+  });
+
+  shareBtnEl?.addEventListener('click', openShareModal);
+  view.querySelector('#btn-close-share')?.addEventListener('click', () => {
+    if (shareDialog?.open) shareDialog.close();
+  });
+  view.querySelector('#btn-close-share-footer')?.addEventListener('click', () => {
+    if (shareDialog?.open) shareDialog.close();
+  });
+  shareDialog?.addEventListener('click', (e) => {
+    if (e.target === shareDialog) shareDialog.close();
+  });
+
+  view.querySelector('#btn-create-share-token')?.addEventListener('click', async (e) => {
+    if (!state.editingPostId) return;
+    const btn = e.currentTarget;
+    const ttlHours = parseInt(view.querySelector('#share-ttl')?.value || '72', 10) || 72;
+    btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/admin/posts/${encodeURIComponent(state.editingPostId)}/preview-token`, {
+        method: 'POST',
+        json: { ttl_hours: ttlHours },
+      });
+      const fullUrl = `${window.location.origin}${res.url || `/preview/${res.token}`}`;
+      if (shareNewSlot) {
+        shareNewSlot.innerHTML = `
+          <div class="share-highlight-box">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+              <strong style="font-size:12.5px;color:var(--admin-success);">新预览链接已生成</strong>
+              <button type="button" class="btn btn-sm" id="btn-copy-new-share">复制链接</button>
+            </div>
+            <div class="share-token-url">${esc(fullUrl)}</div>
+            <div class="share-token-meta">到期：${esc(formatDate(res.expires_at))}</div>
+          </div>
+        `;
+        shareNewSlot.querySelector('#btn-copy-new-share')?.addEventListener('click', async () => {
+          const ok = await copyTextToClipboard(fullUrl);
+          toast(ok ? '预览链接已复制' : '复制失败，请手动复制', ok ? 'success' : 'error');
+        });
+      }
+      await copyTextToClipboard(fullUrl);
+      toast('预览链接已生成并复制到剪贴板', 'success');
+      await refreshShareTokens();
+    } catch (err) {
+      toast(`生成失败：${err.message}`, 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  view.querySelector('#btn-revoke-share-tokens')?.addEventListener('click', async (e) => {
+    if (!state.editingPostId) return;
+    if (!window.confirm('确定撤销此文章的所有私密预览链接？撤销后现有链接将立即失效。')) return;
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/admin/posts/${encodeURIComponent(state.editingPostId)}/preview-token`, {
+        method: 'DELETE',
+      });
+      if (shareNewSlot) shareNewSlot.innerHTML = '';
+      toast(`已撤销 ${res?.revoked ?? 0} 条预览链接`, 'success');
+      await refreshShareTokens();
+    } catch (err) {
+      toast(`撤销失败：${err.message}`, 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   saveBtnEl.addEventListener('click', savePost);
   view.querySelector('#btn-preview-pdf').addEventListener('click', previewPdf);
+
+  // Quick-insert snippets
+  view.querySelectorAll('[data-insert]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.getAttribute('data-insert');
+      const snippet = QUICK_SNIPPETS[key];
+      if (snippet && state.editorInstance) {
+        state.editorInstance.insertAtCursor(snippet);
+      }
+    });
+  });
+
+  // Import local .typ file
+  const typFileInput = view.querySelector('#typ-file-input');
+  view.querySelector('#btn-import-typ')?.addEventListener('click', () => typFileInput?.click());
+  typFileInput?.addEventListener('change', async () => {
+    const file = typFileInput.files && typFileInput.files[0];
+    typFileInput.value = '';
+    if (!file) return;
+    if (state.dirty && !window.confirm(`导入「${file.name}」将替换当前编辑器中的源码，是否继续？`)) {
+      return;
+    }
+    try {
+      const text = await file.text();
+      if (state.editorInstance) {
+        state.editorInstance.setValue(text);
+      }
+      if (!titleEl.value.trim()) {
+        const headingMatch = text.match(/^\s*=\s+(.+?)\s*$/m);
+        if (headingMatch && headingMatch[1]) {
+          titleEl.value = headingMatch[1].trim();
+          if (!slugTouched) {
+            slugEl.value = slugify(titleEl.value);
+          }
+        }
+      }
+      markDirty();
+      schedulePreview();
+      toast(`已导入 ${file.name}`, 'success');
+    } catch (err) {
+      toast(`读取文件失败：${err.message}`, 'error');
+    }
+  });
 
   const fileInput = view.querySelector('#image-file-input');
   view.querySelector('#btn-upload-image').addEventListener('click', () => fileInput.click());
@@ -1137,6 +1752,53 @@ async function renderEditorView(postId = null) {
     },
   });
   engineLabelEl.textContent = state.editorInstance.kind === 'codemirror6' ? 'CodeMirror 6' : '增强编辑器';
+
+  // Check for local unsaved draft recovery
+  try {
+    const rawDraft = localStorage.getItem(getDraftKey(postId));
+    if (rawDraft) {
+      const draft = JSON.parse(rawDraft);
+      const differs = draft && typeof draft === 'object' && (
+        (typeof draft.title === 'string' && draft.title !== post.title) ||
+        (typeof draft.slug === 'string' && draft.slug !== post.slug) ||
+        (typeof draft.summary === 'string' && draft.summary !== (post.summary || '')) ||
+        (typeof draft.tags === 'string' && draft.tags !== tagsStr) ||
+        (typeof draft.source_typ === 'string' && draft.source_typ !== post.source_typ)
+      );
+      if (differs && draftRecoverySlot) {
+        const timeText = draft.savedAt ? formatDate(draft.savedAt) : '刚刚';
+        draftRecoverySlot.innerHTML = `
+          <div class="draft-recovery-banner" role="status">
+            <span>检测到本地未保存草稿（${esc(timeText)}），是否恢复？</span>
+            <div class="draft-recovery-actions">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-restore-local-draft">恢复</button>
+              <button type="button" class="btn btn-sm" id="btn-discard-local-draft">丢弃</button>
+            </div>
+          </div>
+        `;
+        draftRecoverySlot.querySelector('#btn-restore-local-draft')?.addEventListener('click', () => {
+          if (typeof draft.title === 'string') titleEl.value = draft.title;
+          if (typeof draft.slug === 'string') {
+            slugEl.value = draft.slug;
+            if (draft.slug) slugTouched = true;
+          }
+          if (typeof draft.summary === 'string') summaryEl.value = draft.summary;
+          if (typeof draft.tags === 'string') tagsEl.value = draft.tags;
+          if (typeof draft.source_typ === 'string' && state.editorInstance) {
+            state.editorInstance.setValue(draft.source_typ);
+          }
+          draftRecoverySlot.innerHTML = '';
+          markDirty();
+          runPreview();
+          toast('已恢复本地草稿', 'success');
+        });
+        draftRecoverySlot.querySelector('#btn-discard-local-draft')?.addEventListener('click', () => {
+          clearLocalDraft(postId);
+          toast('已丢弃本地草稿', 'info');
+        });
+      }
+    }
+  } catch {}
 
   // Initial live preview (fires immediately without waiting for CM6 CDN)
   await runPreview();
@@ -1208,9 +1870,12 @@ async function renderTemplateView() {
       bodyEl.className = 'template-layout';
       bodyEl.innerHTML = `
         <div class="panel panel-body">
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
-            <strong>当前生效版本：<span class="version-num">v${esc(active.version ?? 1)}</span></strong>
-            <span class="field-hint">${esc(formatDate(active.created_at))}</span>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;">
+            <div>
+              <strong>当前生效版本：<span class="version-num">v${esc(active.version ?? 1)}</span></strong>
+              <span class="field-hint" style="margin-left:10px;">${esc(formatDate(active.created_at))}</span>
+            </div>
+            <button type="button" class="btn btn-sm" id="btn-load-default-tpl">载入最新默认模板</button>
           </div>
           <div class="template-editors">
             <div class="field">
@@ -1261,6 +1926,27 @@ async function renderTemplateView() {
       const noteEl = bodyEl.querySelector('#tpl-note');
       const recompileEl = bodyEl.querySelector('#tpl-recompile');
       const diagEl = bodyEl.querySelector('#tpl-diagnostics');
+
+      bodyEl.querySelector('#btn-load-default-tpl')?.addEventListener('click', async (e) => {
+        if (!window.confirm('将用系统内置的最新默认 Typst 模板与自定义 CSS 替换当前编辑框内容（尚未保存，你可以检查后再保存新版本）。是否继续？')) {
+          return;
+        }
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          const def = await apiFetch('/api/admin/template/default');
+          if (typeof def?.typst_code === 'string') typstEl.value = def.typst_code;
+          if (typeof def?.custom_css === 'string') cssEl.value = def.custom_css;
+          if (!noteEl.value.trim()) {
+            noteEl.value = '载入最新内置默认模板';
+          }
+          toast('已载入最新默认模板，请检查后点击保存', 'info');
+        } catch (err) {
+          toast(`载入默认模板失败：${err.message}`, 'error');
+        } finally {
+          btn.disabled = false;
+        }
+      });
 
       // Allow Tab indent inside template textareas
       [typstEl, cssEl].forEach((ta) => {
@@ -1502,10 +2188,57 @@ async function renderSettingsView() {
           </div>
         </section>
 
+        <section class="panel settings-section">
+          <div class="panel-header">Giscus 评论配置（可选）</div>
+          <div class="panel-body">
+            <p class="field-hint" style="margin:0 0 14px;">填写 GitHub Discussions 的 Giscus 参数后，公开文章底部将显示评论区并自动同步深浅主题；留空则关闭评论。</p>
+            <div class="settings-grid">
+              <div class="field">
+                <label for="s-giscus-repo">仓库 (repo)</label>
+                <input class="input" id="s-giscus-repo" type="text" placeholder="owner/repo" value="${esc(data.giscus_repo || '')}">
+              </div>
+              <div class="field">
+                <label for="s-giscus-repo-id">仓库 ID (repo-id)</label>
+                <input class="input" id="s-giscus-repo-id" type="text" placeholder="R_kgDO..." value="${esc(data.giscus_repo_id || '')}">
+              </div>
+              <div class="field">
+                <label for="s-giscus-category">分类名称 (category)</label>
+                <input class="input" id="s-giscus-category" type="text" placeholder="Announcements" value="${esc(data.giscus_category || '')}">
+              </div>
+              <div class="field">
+                <label for="s-giscus-category-id">分类 ID (category-id)</label>
+                <input class="input" id="s-giscus-category-id" type="text" placeholder="DIC_kwDO..." value="${esc(data.giscus_category_id || '')}">
+              </div>
+            </div>
+          </div>
+        </section>
+
         <div style="display:flex;justify-content:flex-end;gap:10px;">
           <button type="submit" class="btn btn-primary" id="btn-save-settings">保存设置</button>
         </div>
       </form>
+
+      <hr class="security-divider">
+
+      <div id="account-security-section">
+        <section class="panel settings-section">
+          <div class="panel-header">
+            <span>账号安全与会话管理</span>
+            <button type="button" class="btn btn-sm btn-danger" id="btn-revoke-other-sessions" disabled>下线其他设备</button>
+          </div>
+          <div class="panel-body">
+            <div style="font-size:12.5px;font-weight:600;color:var(--admin-text-secondary);margin-bottom:8px;">当前活跃会话</div>
+            <div id="sessions-list-slot" class="field-hint">正在加载会话列表…</div>
+          </div>
+        </section>
+
+        <section class="panel settings-section">
+          <div class="panel-header">修改管理员密码</div>
+          <div class="panel-body" id="password-section-slot">
+            <div class="field-hint">正在检测账号配置…</div>
+          </div>
+        </section>
+      </div>
     `;
 
     const modeSelect = bodyEl.querySelector('#u-mode');
@@ -1535,6 +2268,10 @@ async function renderSettingsView() {
         site_url: bodyEl.querySelector('#s-site-url').value.trim(),
         author_name: bodyEl.querySelector('#s-author-name').value.trim(),
         pdf_allowed_image_hosts: bodyEl.querySelector('#s-pdf-hosts').value.trim(),
+        giscus_repo: bodyEl.querySelector('#s-giscus-repo').value.trim(),
+        giscus_repo_id: bodyEl.querySelector('#s-giscus-repo-id').value.trim(),
+        giscus_category: bodyEl.querySelector('#s-giscus-category').value.trim(),
+        giscus_category_id: bodyEl.querySelector('#s-giscus-category-id').value.trim(),
         uploader_config: {
           mode: modeSelect.value,
           base_url: bodyEl.querySelector('#u-base-url').value.trim(),
@@ -1596,6 +2333,132 @@ async function renderSettingsView() {
         saveBtn.disabled = false;
       }
     });
+
+    // Independent Account Security & Sessions Loader
+    const sessionsSlot = bodyEl.querySelector('#sessions-list-slot');
+    const passwordSlot = bodyEl.querySelector('#password-section-slot');
+    const revokeOthersBtn = bodyEl.querySelector('#btn-revoke-other-sessions');
+
+    async function loadAccountSecurity() {
+      if (!sessionsSlot || !passwordSlot) return;
+      try {
+        const sec = await apiFetch('/api/admin/account/sessions');
+        const sessions = Array.isArray(sec?.sessions) ? sec.sessions : [];
+        const otherCount = sessions.filter((s) => !s.is_current).length;
+        if (revokeOthersBtn) revokeOthersBtn.disabled = otherCount === 0;
+
+        if (!sessions.length) {
+          sessionsSlot.innerHTML = '<div class="field-hint">暂无活跃会话记录。</div>';
+        } else {
+          sessionsSlot.innerHTML = `
+            <ul class="session-list">
+              ${sessions.map((s) => `
+                <li class="session-item">
+                  <div class="session-item-main">
+                    <code>${esc(s.id_prefix || 'session')}…</code>
+                    ${s.is_current ? '<span class="status-badge status-published">当前设备</span>' : '<span class="mini-badge mini-badge-page">其他设备</span>'}
+                  </div>
+                  <div class="session-item-meta">
+                    登录：${esc(formatDate(s.created_at))} · 过期：${esc(formatDate(s.expires_at))}
+                  </div>
+                </li>
+              `).join('')}
+            </ul>
+          `;
+        }
+
+        if (sec?.password_managed_by_env) {
+          passwordSlot.innerHTML = `
+            <div class="info-banner">
+              当前管理员密码由环境变量（<code>ADMIN_PASSWORD</code> 或 <code>ADMIN_PASSWORD_HASH</code>）接管，无法在网页后台直接修改。如需更换密码，请更新服务器环境变量并重启 TyPress 服务。
+            </div>
+          `;
+        } else {
+          passwordSlot.innerHTML = `
+            <form id="password-change-form" class="settings-grid">
+              <div class="field span-2" style="max-width:380px;">
+                <label for="pw-current">当前密码</label>
+                <input class="input" id="pw-current" type="password" autocomplete="current-password" required>
+              </div>
+              <div class="field">
+                <label for="pw-new">新密码（至少 8 位）</label>
+                <input class="input" id="pw-new" type="password" autocomplete="new-password" minlength="8" required>
+              </div>
+              <div class="field">
+                <label for="pw-confirm">确认新密码</label>
+                <input class="input" id="pw-confirm" type="password" autocomplete="new-password" minlength="8" required>
+              </div>
+              <div class="span-2" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="pw-revoke-others" checked>
+                  修改密码后同时下线其他设备
+                </label>
+                <button type="submit" class="btn btn-primary" id="btn-change-password">修改密码</button>
+              </div>
+            </form>
+          `;
+
+          const pwForm = passwordSlot.querySelector('#password-change-form');
+          pwForm?.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const currentPassword = passwordSlot.querySelector('#pw-current').value;
+            const newPassword = passwordSlot.querySelector('#pw-new').value;
+            const confirmPassword = passwordSlot.querySelector('#pw-confirm').value;
+            const revokeOtherSessions = passwordSlot.querySelector('#pw-revoke-others').checked;
+            if (newPassword.length < 8) {
+              toast('新密码长度至少为 8 位', 'error');
+              return;
+            }
+            if (newPassword !== confirmPassword) {
+              toast('两次输入的新密码不一致', 'error');
+              return;
+            }
+            const btn = passwordSlot.querySelector('#btn-change-password');
+            btn.disabled = true;
+            btn.textContent = '提交中…';
+            try {
+              await apiFetch('/api/admin/account/password', {
+                method: 'PUT',
+                json: {
+                  current_password: currentPassword,
+                  new_password: newPassword,
+                  revoke_other_sessions: revokeOtherSessions,
+                },
+              });
+              pwForm.reset();
+              passwordSlot.querySelector('#pw-revoke-others').checked = true;
+              toast('管理员密码已更新', 'success');
+              loadAccountSecurity();
+            } catch (err) {
+              toast(`修改密码失败：${err.message}`, 'error');
+            } finally {
+              btn.disabled = false;
+              btn.textContent = '修改密码';
+            }
+          });
+        }
+      } catch (err) {
+        if (err.message !== 'Unauthorized') {
+          sessionsSlot.innerHTML = `<div style="color:var(--admin-danger);">加载会话信息失败：${esc(err.message)}</div>`;
+          passwordSlot.innerHTML = `<div style="color:var(--admin-danger);">无法检测密码配置：${esc(err.message)}</div>`;
+        }
+      }
+    }
+
+    revokeOthersBtn?.addEventListener('click', async () => {
+      if (!window.confirm('确定下线除当前设备外的所有其他登录会话？')) return;
+      revokeOthersBtn.disabled = true;
+      try {
+        const res = await apiFetch('/api/admin/account/sessions/others', { method: 'DELETE' });
+        toast(`已下线 ${res?.revoked ?? 0} 个其他设备会话`, 'success');
+        await loadAccountSecurity();
+      } catch (err) {
+        toast(`操作失败：${err.message}`, 'error');
+        revokeOthersBtn.disabled = false;
+      }
+    });
+
+    await loadAccountSecurity();
   } catch (err) {
     if (err.message !== 'Unauthorized') {
       bodyEl.innerHTML = `<div style="color:var(--admin-danger);">加载设置失败：${esc(err.message)}</div>`;

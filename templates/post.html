@@ -2,10 +2,25 @@
 
 {% block content %}
 <div class="container post-layout{% if toc.is_empty() %} no-toc{% endif %}">
-  <article class="post-article">
+  <article class="post-article" data-post-slug="{{ post_slug }}">
+    {% if !preview_banner.is_empty() %}
+    <div class="preview-banner" role="status">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="10"></circle>
+        <line x1="12" y1="8" x2="12" y2="12"></line>
+        <line x1="12" y1="16" x2="12.01" y2="16"></line>
+      </svg>
+      <span>{{ preview_banner }}</span>
+    </div>
+    {% endif %}
+
     <header class="post-header">
       <div class="post-breadcrumb">
+        {% if is_page %}
+        <a href="/">← 返回首页</a>
+        {% else %}
         <a href="/">← 返回文章列表</a>
+        {% endif %}
       </div>
       <h1 class="post-title">{{ post_title }}</h1>
       {% if !post_summary.is_empty() %}
@@ -23,15 +38,28 @@
           <span class="meta-dot" aria-hidden="true">·</span>
           <span>约 {{ reading_minutes }} 分钟阅读</span>
         </div>
-        {% if allow_pdf %}
-        <a class="pdf-button" href="/posts/{{ post_slug }}/pdf" target="_blank" rel="noopener">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-            <polyline points="14 2 14 8 20 8"></polyline>
-            <path d="M12 18v-6M9 15l3 3 3-3"></path>
-          </svg>
-          <span>下载 PDF</span>
-        </a>
+        {% if (allow_pdf && !pdf_url.is_empty()) || (allow_source && !source_url.is_empty()) %}
+        <div class="post-meta-actions">
+          {% if allow_source && !source_url.is_empty() %}
+          <a class="source-button" href="{{ source_url }}" target="_blank" rel="noopener">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="16 18 22 12 16 6"></polyline>
+              <polyline points="8 6 2 12 8 18"></polyline>
+            </svg>
+            <span>源码 .typ</span>
+          </a>
+          {% endif %}
+          {% if allow_pdf && !pdf_url.is_empty() %}
+          <a class="pdf-button" href="{{ pdf_url }}" target="_blank" rel="noopener">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+              <polyline points="14 2 14 8 20 8"></polyline>
+              <path d="M12 18v-6M9 15l3 3 3-3"></path>
+            </svg>
+            <span>下载 PDF</span>
+          </a>
+          {% endif %}
+        </div>
         {% endif %}
       </div>
       {% if !tags.is_empty() %}
@@ -47,7 +75,7 @@
       {{ rendered_html|safe }}
     </div>
 
-    {% if prev_post.is_some() || next_post.is_some() %}
+    {% if !is_page && (prev_post.is_some() || next_post.is_some()) %}
     <nav class="post-nav" aria-label="相邻文章导航">
       {% if let Some(prev) = prev_post %}
       <a class="post-nav-card post-nav-prev" href="/posts/{{ prev.slug }}" rel="prev">
@@ -66,14 +94,33 @@
 
     <footer class="post-footer">
       <a class="post-footer-back" href="/">← 返回首页</a>
+      {% if !is_page %}
       <a class="post-footer-archive" href="/archives">查看归档 →</a>
+      {% endif %}
     </footer>
+
+    {% if !is_page && preview_banner.is_empty() && !giscus_repo.is_empty() && !giscus_repo_id.is_empty() && !giscus_category_id.is_empty() %}
+    <section class="giscus-section" aria-label="评论区">
+      <h2 class="giscus-heading">评论</h2>
+      <div
+        id="giscus-container"
+        data-repo="{{ giscus_repo }}"
+        data-repo-id="{{ giscus_repo_id }}"
+        data-category="{{ giscus_category }}"
+        data-category-id="{{ giscus_category_id }}"
+      ></div>
+    </section>
+    {% endif %}
   </article>
 
   {% if !toc.is_empty() %}
-  <aside class="toc-sidebar" aria-label="文章目录">
+  <div id="toc-drawer-backdrop" class="toc-drawer-backdrop" hidden></div>
+  <aside id="toc-sidebar" class="toc-sidebar" aria-label="文章目录">
     <nav class="toc-nav">
-      <div class="toc-heading">目录</div>
+      <div class="toc-drawer-header">
+        <div class="toc-heading">目录</div>
+        <button type="button" id="toc-drawer-close" class="toc-drawer-close" aria-label="关闭目录">×</button>
+      </div>
       <ul class="toc-list">
         {% for item in toc %}
         <li class="toc-item toc-level-{{ item.level }}">
@@ -83,8 +130,27 @@
       </ul>
     </nav>
   </aside>
+  <button type="button" id="toc-mobile-trigger" class="toc-mobile-trigger" aria-controls="toc-sidebar" aria-expanded="false" aria-label="打开目录">
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <line x1="8" y1="6" x2="21" y2="6"></line>
+      <line x1="8" y1="12" x2="21" y2="12"></line>
+      <line x1="8" y1="18" x2="21" y2="18"></line>
+      <line x1="3" y1="6" x2="3.01" y2="6"></line>
+      <line x1="3" y1="12" x2="3.01" y2="12"></line>
+      <line x1="3" y1="18" x2="3.01" y2="18"></line>
+    </svg>
+    <span>目录</span>
+  </button>
   {% endif %}
 </div>
+
+<dialog id="img-lightbox" class="img-lightbox" aria-label="图片放大预览">
+  <div class="img-lightbox-inner">
+    <button type="button" id="img-lightbox-close" class="img-lightbox-close" aria-label="关闭图片预览">×</button>
+    <img id="img-lightbox-img" src="" alt="">
+    <p id="img-lightbox-caption" class="img-lightbox-caption" hidden></p>
+  </div>
+</dialog>
 {% endblock %}
 
 {% block scripts %}
@@ -116,6 +182,98 @@
     }, { rootMargin: '-12% 0px -72% 0px', threshold: 0 });
 
     targets.forEach(function (el) { observer.observe(el); });
+  })();
+
+  (function () {
+    var trigger = document.getElementById('toc-mobile-trigger');
+    var sidebar = document.getElementById('toc-sidebar');
+    var backdrop = document.getElementById('toc-drawer-backdrop');
+    var closeBtn = document.getElementById('toc-drawer-close');
+    if (!trigger || !sidebar || !backdrop) return;
+
+    function openDrawer() {
+      sidebar.classList.add('is-open');
+      backdrop.hidden = false;
+      trigger.setAttribute('aria-expanded', 'true');
+      document.body.classList.add('toc-drawer-open');
+    }
+
+    function closeDrawer() {
+      sidebar.classList.remove('is-open');
+      backdrop.hidden = true;
+      trigger.setAttribute('aria-expanded', 'false');
+      document.body.classList.remove('toc-drawer-open');
+    }
+
+    trigger.addEventListener('click', function () {
+      if (sidebar.classList.contains('is-open')) {
+        closeDrawer();
+      } else {
+        openDrawer();
+      }
+    });
+
+    backdrop.addEventListener('click', closeDrawer);
+    if (closeBtn) closeBtn.addEventListener('click', closeDrawer);
+
+    sidebar.addEventListener('click', function (e) {
+      if (e.target && e.target.closest && e.target.closest('.toc-list a')) {
+        closeDrawer();
+      }
+    });
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && sidebar.classList.contains('is-open')) {
+        closeDrawer();
+      }
+    });
+  })();
+
+  (function () {
+    var dialog = document.getElementById('img-lightbox');
+    var lbImg = document.getElementById('img-lightbox-img');
+    var lbCaption = document.getElementById('img-lightbox-caption');
+    var closeBtn = document.getElementById('img-lightbox-close');
+    var images = document.querySelectorAll('.prose img');
+    if (!dialog || !lbImg || !images.length || typeof dialog.showModal !== 'function') return;
+
+    function openLightbox(img) {
+      var src = img.currentSrc || img.getAttribute('src') || '';
+      if (!src) return;
+      lbImg.src = src;
+      lbImg.alt = img.alt || '';
+      var fig = img.closest ? img.closest('figure') : null;
+      var figcap = fig ? fig.querySelector('figcaption') : null;
+      var captionText = (figcap && figcap.textContent ? figcap.textContent.trim() : '') || (img.alt || '').trim();
+      if (lbCaption) {
+        if (captionText) {
+          lbCaption.textContent = captionText;
+          lbCaption.hidden = false;
+        } else {
+          lbCaption.textContent = '';
+          lbCaption.hidden = true;
+        }
+      }
+      if (!dialog.open) dialog.showModal();
+    }
+
+    Array.prototype.forEach.call(images, function (img) {
+      img.addEventListener('click', function () {
+        openLightbox(img);
+      });
+    });
+
+    if (closeBtn) {
+      closeBtn.addEventListener('click', function () {
+        if (dialog.open) dialog.close();
+      });
+    }
+
+    dialog.addEventListener('click', function (e) {
+      if (e.target === dialog) {
+        dialog.close();
+      }
+    });
   })();
 
   (function () {
@@ -192,6 +350,44 @@
       });
 
       wrap.appendChild(btn);
+    });
+  })();
+
+  (function () {
+    var container = document.getElementById('giscus-container');
+    if (!container) return;
+
+    function getTheme() {
+      return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+    }
+
+    var script = document.createElement('script');
+    script.src = 'https://giscus.app/client.js';
+    script.async = true;
+    script.crossOrigin = 'anonymous';
+    script.setAttribute('data-repo', container.getAttribute('data-repo') || '');
+    script.setAttribute('data-repo-id', container.getAttribute('data-repo-id') || '');
+    script.setAttribute('data-category', container.getAttribute('data-category') || '');
+    script.setAttribute('data-category-id', container.getAttribute('data-category-id') || '');
+    script.setAttribute('data-mapping', 'pathname');
+    script.setAttribute('data-strict', '0');
+    script.setAttribute('data-reactions-enabled', '1');
+    script.setAttribute('data-emit-metadata', '0');
+    script.setAttribute('data-input-position', 'top');
+    script.setAttribute('data-theme', getTheme());
+    script.setAttribute('data-lang', 'zh-CN');
+    script.setAttribute('data-loading', 'lazy');
+    container.appendChild(script);
+
+    window.addEventListener('typress-theme-change', function (e) {
+      var nextTheme = (e && e.detail && e.detail.theme === 'dark') ? 'dark' : 'light';
+      var iframe = document.querySelector('iframe.giscus-frame');
+      if (iframe && iframe.contentWindow) {
+        iframe.contentWindow.postMessage(
+          { giscus: { setConfig: { theme: nextTheme } } },
+          'https://giscus.app'
+        );
+      }
     });
   })();
 </script>

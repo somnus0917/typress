@@ -1,20 +1,24 @@
+use std::str::FromStr;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_TYPE, COOKIE, ETAG, IF_NONE_MATCH, REFERRER_POLICY, RETRY_AFTER,
-    SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, ETAG, IF_NONE_MATCH, REFERRER_POLICY,
+    RETRY_AFTER, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::Row;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+use typress::auth;
 use typress::config::Config;
 use typress::db::queries;
 use typress::uploader::{UploaderConfig, MASKED_SECRET};
-use typress::{bootstrap, build_app, AppState, DEFAULT_GLOBAL_TEMPLATE};
+use typress::{bootstrap, build_app, AppState, DEFAULT_CUSTOM_CSS, DEFAULT_GLOBAL_TEMPLATE};
 
 const TEST_ADMIN_USER: &str = "admin";
 const TEST_ADMIN_PASS: &str = "integration-test-secret-pass";
@@ -1838,3 +1842,1953 @@ async fn test_upload_image_rejects_spoofed_svg_html() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+async fn login_with_credentials(
+    app: &axum::Router,
+    username: &str,
+    password: &str,
+) -> (StatusCode, Option<String>) {
+    let req = json_req(
+        Method::POST,
+        "/api/auth/login",
+        None,
+        false,
+        json!({
+            "username": username,
+            "password": password,
+        }),
+    );
+    let (status, headers, _) = send_req(app, req).await;
+    (status, extract_cookie_pair(&headers))
+}
+
+const LEGACY_TEMPLATE_WITHOUT_TYPRESS_DOC: &str = r#"// Legacy v1 template without typress_doc
+#let pic(url, alt: "", caption: none, width: auto) = context {
+  if target() == "html" {
+    html.elem("figure", attrs: (class: "typ-figure"), {
+      html.elem("img", attrs: (src: url, alt: alt))
+      if caption != none { html.elem("figcaption", caption) }
+    })
+  } else {
+    block(inset: 8pt, stroke: 0.5pt + luma(180))[Image: #alt]
+  }
+}
+
+#let callout(kind: "note", title: none, body) = context {
+  let label = if title != none { title } else { "Note" }
+  if target() == "html" {
+    html.elem("aside", attrs: (class: "typ-callout typ-callout-" + kind), {
+      html.elem("div", attrs: (class: "typ-callout-title"), label)
+      html.elem("div", attrs: (class: "typ-callout-body"), body)
+    })
+  } else {
+    block(width: 100%, inset: 8pt, stroke: (left: 2pt + luma(80)))[*#label*: #body]
+  }
+}
+
+#let frame(body) = context {
+  if target() == "html" {
+    html.elem("div", attrs: (class: "typ-frame"), html.frame(body))
+  } else {
+    body
+  }
+}
+
+#set text(lang: "zh")
+#show: doc => context if target() == "paged" {
+  set page(paper: "a4", margin: 2cm)
+  doc
+} else {
+  doc
+}
+"#;
+
+#[tokio::test]
+async fn test_typress_doc_pdf_metadata_cache_invalidation_and_legacy_template_compat() {
+    let (_dir, _cfg, _state, app) = setup_app().await;
+    let cookie = login_admin(&app).await;
+
+    // 1. Create published post with metadata (title, summary, tags)
+    let slug = "pdf-meta-compat";
+    let (status, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Publication Grade PDF",
+                "slug": slug,
+                "summary": "Initial summary for PDF metadata header.",
+                "source_typ": "= Overview\n\nBody text with math $a^2 + b^2 = c^2$.\n\n#callout(kind: \"tip\")[Metadata works!]\n",
+                "status": "published",
+                "allow_pdf": true,
+                "tags": ["Typst", "PDF"]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create failed: {}", String::from_utf8_lossy(&body));
+    let post_id = serde_json::from_slice::<Value>(&body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // 2. Preview PDF with full DocMeta fields succeeds
+    let (status, headers, preview_pdf) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/preview/pdf",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Preview Header Title",
+                "summary": "Preview subtitle",
+                "tags": ["Rust", "Typst"],
+                "published_at": "2026-04-15T10:00:00Z",
+                "source_typ": "= Preview Body\n\nHello PDF.\n",
+                "template_code": null
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "preview/pdf failed");
+    assert_eq!(
+        headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/pdf")
+    );
+    assert!(preview_pdf.starts_with(b"%PDF-"));
+
+    // 3. Public PDF export returns valid PDF + ETag
+    let (status, headers, pdf_v1) = send_req(
+        &app,
+        empty_req(Method::GET, &format!("/posts/{slug}/pdf"), None, false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(pdf_v1.starts_with(b"%PDF-"));
+    let etag_v1 = headers
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("PDF ETag present")
+        .to_string();
+
+    // 4. Changing site author_name invalidates PDF cache hash & ETag without touching post source
+    let (status, _, body) = send_req(
+        &app,
+        json_req(
+            Method::PUT,
+            "/api/admin/settings",
+            Some(&cookie),
+            true,
+            json!({
+                "site_title": "TyPress",
+                "site_subtitle": "Subtitle",
+                "site_url": "https://blog.example.com",
+                "author_name": "Ada Lovelace",
+                "pdf_allowed_image_hosts": "img.saulchen.com",
+                "uploader_config": {}
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "settings update failed: {}", String::from_utf8_lossy(&body));
+
+    let (status, headers, pdf_v2) = send_req(
+        &app,
+        empty_req(Method::GET, &format!("/posts/{slug}/pdf"), None, false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(pdf_v2.starts_with(b"%PDF-"));
+    let etag_v2 = headers
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("updated PDF ETag present")
+        .to_string();
+    assert_ne!(
+        etag_v1, etag_v2,
+        "changing author_name in DocMeta must produce a new PDF cache hash / ETag"
+    );
+
+    // Conditional request with updated ETag -> 304
+    let cond = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/posts/{slug}/pdf"))
+        .header(IF_NONE_MATCH, &etag_v2)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, cond_body) = send_req(&app, cond).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(cond_body.is_empty());
+
+    // 5. Updating post title changes PDF ETag again
+    let (status, _, _) = send_req(
+        &app,
+        json_req(
+            Method::PUT,
+            &format!("/api/admin/posts/{post_id}"),
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Publication Grade PDF (Revised)",
+                "slug": slug,
+                "summary": "Updated summary",
+                "source_typ": "= Overview\n\nBody text with math $a^2 + b^2 = c^2$.\n\n#callout(kind: \"tip\")[Metadata works!]\n",
+                "status": "published",
+                "allow_pdf": true,
+                "tags": ["Typst", "PDF"]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, headers, pdf_v3) = send_req(
+        &app,
+        empty_req(Method::GET, &format!("/posts/{slug}/pdf"), None, false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(pdf_v3.starts_with(b"%PDF-"));
+    let etag_v3 = headers
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    assert_ne!(etag_v2, etag_v3, "changing post title must invalidate PDF ETag");
+
+    // 6. Broken paged-only error inside typress_doc is rejected by template validator (400)
+    let broken_typress_doc = format!(
+        "{LEGACY_TEMPLATE_WITHOUT_TYPRESS_DOC}\n\
+         #let typress_doc(meta, body) = {{\n\
+           show: doc => context if target() == \"paged\" {{\n\
+             let boom = nonexistent_typress_doc_sym\n\
+             doc\n\
+           }} else {{ doc }}\n\
+           body\n\
+         }}\n"
+    );
+    let (status, _, body) = send_req(
+        &app,
+        json_req(
+            Method::PUT,
+            "/api/admin/template",
+            Some(&cookie),
+            true,
+            json!({
+                "typst_code": broken_typress_doc,
+                "custom_css": "",
+                "note": "broken typress_doc",
+                "recompile_all": false
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let bad_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(bad_json["ok"], false);
+    assert!(bad_json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["severity"] == "error" && d["file"] == "template.typ"));
+
+    // 7. Install legacy template WITHOUT typress_doc -> backward compatibility in HTML & PDF
+    let (status, _, body) = send_req(
+        &app,
+        json_req(
+            Method::PUT,
+            "/api/admin/template",
+            Some(&cookie),
+            true,
+            json!({
+                "typst_code": LEGACY_TEMPLATE_WITHOUT_TYPRESS_DOC,
+                "custom_css": "/* legacy-compat */",
+                "note": "Legacy template without typress_doc",
+                "recompile_all": true
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "legacy template without typress_doc must validate & save: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let recompile = wait_for_recompile(&app, &cookie).await;
+    assert!(
+        recompile["failed"].as_array().unwrap().is_empty(),
+        "legacy template recompile had failures: {recompile}"
+    );
+
+    let (status, _, html_body) = send_req(
+        &app,
+        empty_req(Method::GET, &format!("/posts/{slug}"), None, false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8(html_body).unwrap().contains("Metadata works!"));
+
+    let (status, _, legacy_pdf) = send_req(
+        &app,
+        empty_req(Method::GET, &format!("/posts/{slug}/pdf"), None, false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        legacy_pdf.starts_with(b"%PDF-"),
+        "legacy template must still export valid PDF"
+    );
+}
+
+#[tokio::test]
+async fn test_full_text_search_fts5_cjk_fallback_exclusions_and_xss_safety() {
+    let (_dir, _cfg, _state, app) = setup_app().await;
+    let cookie = login_admin(&app).await;
+
+    // 1. Published post with English body, Chinese >=3 char & 2-char phrases, and XSS text
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Systems & Consensus Notes",
+                "slug": "consensus-notes",
+                "summary": "Overview of Raft and Paxos.",
+                "source_typ": "= Consensus\n\nWe examine quantum-entanglement-protocol and 分布式共识算法 with 图论 basics.\n\nCode snippet: `<script>alert(\"xss-search\")</script> & <b>matchtoken</b>`.\n",
+                "status": "published",
+                "kind": "post",
+                "allow_pdf": true,
+                "tags": ["Distributed"]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create post failed: {}", String::from_utf8_lossy(&body));
+
+    // 2. Published standalone page
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "关于本站",
+                "slug": "about-search",
+                "summary": "站点架构说明",
+                "source_typ": "= 关于\n\n这是基于 Rust 编写的自托管博客引擎，聚焦简洁排版。\n",
+                "status": "published",
+                "kind": "page",
+                "allow_pdf": true,
+                "tags": []
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create page failed: {}", String::from_utf8_lossy(&body));
+
+    // 3. Draft post (must be excluded from search)
+    let (st, _, _) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Secret Draft",
+                "slug": "secret-draft-search",
+                "summary": "Hidden草稿",
+                "source_typ": "= Draft\n\nContains secret-draft-needle and 草稿内容.\n",
+                "status": "draft",
+                "kind": "post"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 4. Future scheduled post (must be excluded from search)
+    let (st, _, _) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Scheduled Future Article",
+                "slug": "future-search-post",
+                "summary": "未来计划",
+                "source_typ": "= Future\n\nContains future-scheduled-needle and 未来特性.\n",
+                "status": "published",
+                "kind": "post",
+                "published_at": "2099-01-01T00:00:00Z"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // >=3 char English body search via FTS5
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/api/search?q=quantum-entanglement", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let en_res: Value = serde_json::from_slice(&body).unwrap();
+    let en_items = en_res["results"].as_array().unwrap();
+    assert_eq!(en_items.len(), 1);
+    assert_eq!(en_items[0]["slug"], "consensus-notes");
+    assert_eq!(en_items[0]["url"], "/posts/consensus-notes");
+    assert_eq!(en_items[0]["kind"], "post");
+    assert_eq!(en_items[0]["kind_label"], "文章");
+    assert!(
+        en_items[0]["snippet_html"]
+            .as_str()
+            .unwrap()
+            .contains("<mark>quantum-entanglement</mark>"),
+        "expected highlighted snippet: {}",
+        en_items[0]["snippet_html"]
+    );
+
+    // >=3 char Chinese body search via FTS5
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(
+            Method::GET,
+            "/api/search?q=%E5%88%86%E5%B8%83%E5%BC%8F%E5%85%B1%E8%AF%86",
+            None,
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let zh_res: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(zh_res["results"].as_array().unwrap().len(), 1);
+    assert_eq!(zh_res["results"][0]["slug"], "consensus-notes");
+    assert!(zh_res["results"][0]["snippet_html"]
+        .as_str()
+        .unwrap()
+        .contains("<mark>分布式共识</mark>"));
+
+    // 2-char Chinese search via LIKE fallback ("图论")
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/api/search?q=%E5%9B%BE%E8%AE%BA", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let zh2_res: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(zh2_res["results"].as_array().unwrap().len(), 1);
+    assert_eq!(zh2_res["results"][0]["slug"], "consensus-notes");
+    assert!(zh2_res["results"][0]["snippet_html"]
+        .as_str()
+        .unwrap()
+        .contains("<mark>图论</mark>"));
+
+    // 1-char Chinese search via LIKE fallback ("架" matches standalone page "站点架构说明")
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/api/search?q=%E6%9E%B6", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let zh1_res: Value = serde_json::from_slice(&body).unwrap();
+    let zh1_items = zh1_res["results"].as_array().unwrap();
+    assert!(
+        zh1_items
+            .iter()
+            .any(|r| r["slug"] == "about-search" && r["kind"] == "page" && r["url"] == "/about-search" && r["kind_label"] == "页面"),
+        "1-char Chinese LIKE fallback must find standalone page: {zh1_res}"
+    );
+
+    // Draft & future scheduled posts MUST be excluded (both >=3 char FTS5 and 2-char LIKE)
+    for forbidden_q in [
+        "secret-draft-needle",
+        "%E8%8D%89%E7%A8%BF", // 草稿
+        "future-scheduled-needle",
+        "%E6%9C%AA%E6%9D%A5", // 未来
+    ] {
+        let (st, _, body) = send_req(
+            &app,
+            empty_req(Method::GET, &format!("/api/search?q={forbidden_q}"), None, false),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            res["results"].as_array().unwrap().is_empty(),
+            "draft/scheduled query {forbidden_q} leaked results: {res}"
+        );
+    }
+
+    // XSS-safe snippet_html in both JSON API and SSR `/search`
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/api/search?q=matchtoken", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let xss_res: Value = serde_json::from_slice(&body).unwrap();
+    let snippet = xss_res["results"][0]["snippet_html"].as_str().unwrap();
+    assert!(snippet.contains("<mark>matchtoken</mark>"), "got: {snippet}");
+    assert!(
+        !snippet.contains("<script>") && !snippet.contains("<b>"),
+        "unescaped HTML tags leaked into snippet_html: {snippet}"
+    );
+    assert!(
+        snippet.contains("&lt;script&gt;") && snippet.contains("&lt;b&gt;"),
+        "expected HTML-escaped tags in snippet_html: {snippet}"
+    );
+
+    // Searching directly for `<script>` must highlight escaped `&lt;script&gt;` without emitting raw `<script>`
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/search?q=%3Cscript%3E", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let search_html = String::from_utf8(body).unwrap();
+    assert!(search_html.contains("<mark>&lt;script&gt;</mark>"), "expected escaped mark in SSR search");
+    assert!(!search_html.contains(r#"<script>alert("xss-search")</script>"#));
+
+    // SSR /search empty state & valid query & home modal wiring
+    let (st, _, body) = send_req(&app, empty_req(Method::GET, "/search", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8(body).unwrap().contains("输入关键词开始搜索"));
+
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/search?q=quantum-entanglement", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ssr_hit = String::from_utf8(body).unwrap();
+    assert!(
+        ssr_hit.contains("Systems &amp; Consensus Notes")
+            || ssr_hit.contains("Systems &#38; Consensus Notes"),
+        "expected escaped title in SSR search output"
+    );
+    assert!(ssr_hit.contains("<mark>quantum-entanglement</mark>"));
+
+    let (st, _, body) = send_req(&app, empty_req(Method::GET, "/", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    let home = String::from_utf8(body).unwrap();
+    assert!(home.contains(r#"id="search-trigger""#));
+    assert!(home.contains(r#"id="search-modal""#));
+}
+
+#[tokio::test]
+async fn test_standalone_pages_routing_nav_sitemap_exclusions_and_reserved_slugs() {
+    let (_dir, _cfg, _state, app) = setup_app().await;
+    let cookie = login_admin(&app).await;
+
+    // 1. Reserved slugs rejected with 400 for kind="page"
+    for reserved in ["admin", "search", "api", "posts", "archives", "tags", "preview", "rss.xml"] {
+        let (st, _, body) = send_req(
+            &app,
+            json_req(
+                Method::POST,
+                "/api/admin/posts",
+                Some(&cookie),
+                true,
+                json!({
+                    "title": format!("Reserved {reserved}"),
+                    "slug": reserved,
+                    "summary": "",
+                    "source_typ": "= Reserved\n\nNope.",
+                    "status": "published",
+                    "kind": "page"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "reserved page slug `{reserved}` must be rejected with 400, got: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    // 2. Create standalone page `about`
+    let about_source = "= 关于我\n\n这是独立页面内容，包含唯一词 standalone-about-sentinel。\n";
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "关于我",
+                "slug": "about",
+                "summary": "Standalone about summary marker.",
+                "source_typ": about_source,
+                "status": "published",
+                "kind": "page",
+                "allow_pdf": true,
+                "allow_source": true,
+                "tags": ["PageOnlyTag"]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create about page failed: {}", String::from_utf8_lossy(&body));
+    let about_id = serde_json::from_slice::<Value>(&body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // Updating existing page to a reserved slug is also rejected with 400
+    let (st, _, _) = send_req(
+        &app,
+        json_req(
+            Method::PUT,
+            &format!("/api/admin/posts/{about_id}"),
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Hijack Search",
+                "slug": "search",
+                "summary": "",
+                "source_typ": about_source,
+                "status": "published",
+                "kind": "page"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 3. `/about` and `/p/about` both render 200 with active nav, PDF & source links, and NO prev/next nav
+    for page_url in ["/about", "/p/about"] {
+        let (st, _, body) = send_req(&app, empty_req(Method::GET, page_url, None, false)).await;
+        assert_eq!(st, StatusCode::OK, "expected 200 on {page_url}");
+        let html = String::from_utf8(body).unwrap();
+        assert!(html.contains("关于我"));
+        assert!(html.contains("standalone-about-sentinel"));
+        assert!(html.contains(r#"href="/p/about/pdf""#));
+        assert!(html.contains(r#"href="/p/about/source.typ""#));
+        assert!(
+            html.contains(r#"<a href="/about" class="nav-link is-active">关于我</a>"#),
+            "expected active nav link on {page_url}"
+        );
+        assert!(
+            !html.contains("post-nav-card"),
+            "standalone page must not render prev/next article nav"
+        );
+    }
+
+    // `/posts/about` must 404 (kind='page' is not served under /posts/)
+    let (st, _, _) = send_req(&app, empty_req(Method::GET, "/posts/about", None, false)).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // `/about/pdf` and `/p/about/pdf` both return valid PDF
+    for pdf_url in ["/about/pdf", "/p/about/pdf"] {
+        let (st, headers, pdf) = send_req(&app, empty_req(Method::GET, pdf_url, None, false)).await;
+        assert_eq!(st, StatusCode::OK, "expected 200 on {pdf_url}");
+        assert_eq!(
+            headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/pdf")
+        );
+        assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    // `/about/source.typ` and `/p/about/source.typ` return raw Typst source
+    for src_url in ["/about/source.typ", "/p/about/source.typ"] {
+        let (st, headers, src_body) =
+            send_req(&app, empty_req(Method::GET, src_url, None, false)).await;
+        assert_eq!(st, StatusCode::OK, "expected 200 on {src_url}");
+        let ct = headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("text/plain"), "unexpected content-type: {ct}");
+        assert_eq!(String::from_utf8(src_body).unwrap(), about_source);
+    }
+
+    // `/api/pdf` and `/api/source.typ` must return JSON 404 (not HTML page handler)
+    for api_404 in ["/api/pdf", "/api/source.typ"] {
+        let (st, _, body) = send_req(&app, empty_req(Method::GET, api_404, None, false)).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let err_json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err_json["error"], "Not found");
+    }
+
+    // 4. Included in top nav, `/sitemap.xml`, and `/api/search`
+    let (st, _, body) = send_req(&app, empty_req(Method::GET, "/", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    let home_html = String::from_utf8(body).unwrap();
+    assert!(
+        home_html.contains(r#"<a href="/about" class="nav-link">关于我</a>"#),
+        "standalone page must appear in top nav"
+    );
+    // Excluded from `/` post list cards
+    assert!(
+        !home_html.contains("Standalone about summary marker."),
+        "standalone page must not appear in home post cards"
+    );
+    assert!(!home_html.contains("/posts/about"));
+
+    let (st, _, body) = send_req(&app, empty_req(Method::GET, "/sitemap.xml", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    let sitemap = String::from_utf8(body).unwrap();
+    assert!(sitemap.contains("/about</loc>"), "standalone page must appear in sitemap.xml");
+
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/api/search?q=standalone-about-sentinel", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let search_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(search_json["results"].as_array().unwrap().len(), 1);
+    assert_eq!(search_json["results"][0]["url"], "/about");
+    assert_eq!(search_json["results"][0]["kind"], "page");
+
+    // 5. Excluded from `/archives`, `/tags`, `/rss.xml`, `/feed.xml`
+    let (st, _, body) = send_req(&app, empty_req(Method::GET, "/archives", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    let archives_html = String::from_utf8(body).unwrap();
+    assert!(!archives_html.contains("/posts/about"));
+    assert!(
+        !archives_html.contains(r#"class="archive-link" href="/posts/about""#),
+        "standalone page must not appear in archives"
+    );
+
+    let (st, _, body) = send_req(&app, empty_req(Method::GET, "/tags", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !String::from_utf8(body).unwrap().contains("PageOnlyTag"),
+        "standalone page tags must not appear on /tags"
+    );
+
+    for feed_path in ["/rss.xml", "/feed.xml"] {
+        let (st, _, body) = send_req(&app, empty_req(Method::GET, feed_path, None, false)).await;
+        assert_eq!(st, StatusCode::OK);
+        let xml = String::from_utf8(body).unwrap();
+        assert!(
+            !xml.contains("standalone-about-sentinel") && !xml.contains("Standalone about summary marker."),
+            "standalone page must not appear in {feed_path}"
+        );
+    }
+
+    // 6. Admin filter `?kind=page` vs `?kind=post`
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/api/admin/posts?kind=page", Some(&cookie), false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pages_list: Value = serde_json::from_slice(&body).unwrap();
+    let page_items = pages_list["items"].as_array().unwrap();
+    assert_eq!(page_items.len(), 1);
+    assert_eq!(page_items[0]["slug"], "about");
+    assert_eq!(page_items[0]["kind"], "page");
+
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/api/admin/posts?kind=post", Some(&cookie), false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let posts_list: Value = serde_json::from_slice(&body).unwrap();
+    assert!(posts_list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["kind"] == "post"));
+}
+
+#[tokio::test]
+async fn test_pinned_ordering_scheduled_publishing_and_source_export() {
+    let (_dir, _cfg, _state, app) = setup_app().await;
+    let cookie = login_admin(&app).await;
+
+    // Invalid published_at rejected with 400
+    let (st, _, _) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Bad Timestamp",
+                "slug": "bad-ts",
+                "source_typ": "= Bad",
+                "status": "published",
+                "published_at": "not-a-valid-date"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 1. Create older pinned post (with +08:00 timezone offset) and allow_source: true
+    let pinned_src = "= Pinned Older\n\nThis post is pinned and exposes source.typ.\n";
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Pinned Older Post",
+                "slug": "pinned-older",
+                "summary": "Pinned summary",
+                "source_typ": pinned_src,
+                "status": "published",
+                "pinned": true,
+                "allow_pdf": true,
+                "allow_source": true,
+                "published_at": "2025-02-01T08:00:00+08:00",
+                "tags": ["PinTag"]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create pinned failed: {}", String::from_utf8_lossy(&body));
+    let pinned_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        pinned_json["post"]["published_at"],
+        "2025-02-01T00:00:00+00:00",
+        "published_at must be normalized to UTC RFC3339"
+    );
+
+    // 2. Create newer non-pinned post with allow_source: false
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Newer Normal Post",
+                "slug": "newer-normal",
+                "summary": "Newer summary",
+                "source_typ": "= Newer\n\nNot pinned, source disabled.\n",
+                "status": "published",
+                "pinned": false,
+                "allow_pdf": true,
+                "allow_source": false,
+                "published_at": "2026-06-01T00:00:00Z",
+                "tags": ["NormalTag"]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create newer failed: {}", String::from_utf8_lossy(&body));
+
+    // 3. Create future scheduled post
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Future Scheduled Launch",
+                "slug": "future-launch",
+                "summary": "Scheduled for 2099",
+                "source_typ": "= Future\n\nUnique future-launch-body-token.\n",
+                "status": "published",
+                "pinned": false,
+                "allow_pdf": true,
+                "allow_source": true,
+                "published_at": "2099-05-01T12:00:00Z",
+                "tags": ["FutureOnlyTag"]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create scheduled failed: {}", String::from_utf8_lossy(&body));
+    let future_id = serde_json::from_slice::<Value>(&body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // Verify `/` puts `pinned-older` BEFORE `newer-normal` and shows `置顶` badge, and hides `future-launch`
+    let (st, _, body) = send_req(&app, empty_req(Method::GET, "/", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    let home = String::from_utf8(body).unwrap();
+    let idx_pinned = home
+        .find("/posts/pinned-older")
+        .expect("pinned-older must appear on /");
+    let idx_newer = home
+        .find("/posts/newer-normal")
+        .expect("newer-normal must appear on /");
+    assert!(
+        idx_pinned < idx_newer,
+        "pinned older post must be ordered ahead of newer non-pinned post"
+    );
+    assert!(home.contains(r#"<span class="pin-badge">置顶</span>"#));
+    assert!(home.contains("post-card is-pinned"));
+    assert!(!home.contains("future-launch"), "future scheduled post must be hidden on /");
+
+    // Future scheduled post hidden across all public endpoints
+    for hidden_path in [
+        "/posts/future-launch",
+        "/posts/future-launch/pdf",
+        "/posts/future-launch/source.typ",
+    ] {
+        let (st, _, _) = send_req(&app, empty_req(Method::GET, hidden_path, None, false)).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "future post must 404 on {hidden_path}");
+    }
+    for feed_or_list in ["/archives", "/tags", "/rss.xml", "/sitemap.xml"] {
+        let (st, _, body) = send_req(&app, empty_req(Method::GET, feed_or_list, None, false)).await;
+        assert_eq!(st, StatusCode::OK);
+        let text = String::from_utf8(body).unwrap();
+        assert!(
+            !text.contains("future-launch") && !text.contains("FutureOnlyTag"),
+            "future scheduled post leaked into {feed_or_list}"
+        );
+    }
+
+    // Move scheduled post's published_at into the past -> becomes publicly visible immediately
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::PUT,
+            &format!("/api/admin/posts/{future_id}"),
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Future Scheduled Launch",
+                "slug": "future-launch",
+                "summary": "Now live",
+                "source_typ": "= Future\n\nUnique future-launch-body-token.\n",
+                "status": "published",
+                "pinned": false,
+                "allow_pdf": true,
+                "allow_source": true,
+                "published_at": "2026-03-01T00:00:00Z",
+                "tags": ["FutureOnlyTag"]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "reschedule failed: {}", String::from_utf8_lossy(&body));
+
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/posts/future-launch", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8(body).unwrap().contains("future-launch-body-token"));
+
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/api/search?q=future-launch-body-token", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let search_live: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(search_live["results"].as_array().unwrap().len(), 1);
+
+    // 4. `allow_source` export (`200` + ETag/304 when enabled, `404` when disabled)
+    let (st, headers, src_body) = send_req(
+        &app,
+        empty_req(Method::GET, "/posts/pinned-older/source.typ", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("text/plain"));
+    assert_eq!(String::from_utf8(src_body).unwrap(), pinned_src);
+    let src_etag = headers
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("source.typ ETag present")
+        .to_string();
+
+    let cond = Request::builder()
+        .method(Method::GET)
+        .uri("/posts/pinned-older/source.typ")
+        .header(IF_NONE_MATCH, &src_etag)
+        .body(Body::empty())
+        .unwrap();
+    let (st, _, cond_body) = send_req(&app, cond).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    assert!(cond_body.is_empty());
+
+    let (st, _, html_with_src) = send_req(
+        &app,
+        empty_req(Method::GET, "/posts/pinned-older", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8(html_with_src)
+        .unwrap()
+        .contains(r#"href="/posts/pinned-older/source.typ""#));
+
+    let (st, _, _) = send_req(
+        &app,
+        empty_req(Method::GET, "/posts/newer-normal/source.typ", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _, html_no_src) = send_req(
+        &app,
+        empty_req(Method::GET, "/posts/newer-normal", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!String::from_utf8(html_no_src)
+        .unwrap()
+        .contains("/posts/newer-normal/source.typ"));
+}
+
+#[tokio::test]
+async fn test_post_revisions_snapshot_inspect_and_restore() {
+    let (_dir, _cfg, _state, app) = setup_app().await;
+    let cookie = login_admin(&app).await;
+
+    let src_v1 = "= Revision One\n\nOriginal alpha revision sentinel.\n";
+    let src_v2 = "= Revision Two\n\nSecond beta revision content.\n";
+    let src_v3 = "= Revision Three\n\nThird gamma revision content.\n";
+
+    // Create v1
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Revision Title v1",
+                "slug": "revisions-demo",
+                "summary": "Summary v1",
+                "source_typ": src_v1,
+                "status": "published"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let post_id = serde_json::from_slice::<Value>(&body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // Initially 0 revisions
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/admin/posts/{post_id}/revisions"),
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(serde_json::from_slice::<Value>(&body).unwrap()["revisions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Update to v2 (auto-snapshots v1)
+    let (st, _, _) = send_req(
+        &app,
+        json_req(
+            Method::PUT,
+            &format!("/api/admin/posts/{post_id}"),
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Revision Title v2",
+                "slug": "revisions-demo",
+                "summary": "Summary v2",
+                "source_typ": src_v2,
+                "status": "published"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Update to v3 (auto-snapshots v2)
+    let (st, _, _) = send_req(
+        &app,
+        json_req(
+            Method::PUT,
+            &format!("/api/admin/posts/{post_id}"),
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Revision Title v3",
+                "slug": "revisions-demo",
+                "summary": "Summary v3",
+                "source_typ": src_v3,
+                "status": "published"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // GET /revisions returns 2 snapshots (newest first: v2, then v1)
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/admin/posts/{post_id}/revisions"),
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rev_list = serde_json::from_slice::<Value>(&body).unwrap();
+    let revs = rev_list["revisions"].as_array().unwrap();
+    assert_eq!(revs.len(), 2);
+    assert_eq!(revs[0]["title"], "Revision Title v2");
+    assert_eq!(revs[1]["title"], "Revision Title v1");
+    assert_eq!(revs[1]["source_len"].as_i64(), Some(src_v1.chars().count() as i64));
+
+    let rev1_id = revs[1]["id"].as_i64().unwrap();
+
+    // GET /revisions/{rev_id} returns full snapshot source
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/admin/posts/{post_id}/revisions/{rev1_id}"),
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rev1: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rev1["title"], "Revision Title v1");
+    assert_eq!(rev1["summary"], "Summary v1");
+    assert_eq!(rev1["source_typ"], src_v1);
+
+    // Nonexistent revision returns 404
+    let (st, _, _) = send_req(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/admin/posts/{post_id}/revisions/999999"),
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Restore without CSRF rejected with 403
+    let (st, _, _) = send_req(
+        &app,
+        empty_req(
+            Method::POST,
+            &format!("/api/admin/posts/{post_id}/revisions/{rev1_id}/restore"),
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // POST /revisions/{rev1_id}/restore restores v1 AND creates reverse snapshot of v3
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(
+            Method::POST,
+            &format!("/api/admin/posts/{post_id}/revisions/{rev1_id}/restore"),
+            Some(&cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "restore failed: {}", String::from_utf8_lossy(&body));
+    let restored: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(restored["ok"], true);
+    assert_eq!(restored["post"]["title"], "Revision Title v1");
+    assert_eq!(restored["post"]["source_typ"], src_v1);
+
+    // Public page & search index immediately reflect restored v1 content
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/posts/revisions-demo", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8(body)
+        .unwrap()
+        .contains("Original alpha revision sentinel."));
+
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/api/search?q=alpha%20revision%20sentinel", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Revisions list now has 3 snapshots, with newest being the reverse snapshot of v3
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/admin/posts/{post_id}/revisions"),
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let after_revs = serde_json::from_slice::<Value>(&body).unwrap();
+    let after_arr = after_revs["revisions"].as_array().unwrap();
+    assert_eq!(after_arr.len(), 3);
+    assert_eq!(
+        after_arr[0]["title"], "Revision Title v3",
+        "restoring a revision must create a reverse snapshot of the previous state"
+    );
+}
+
+#[tokio::test]
+async fn test_private_draft_preview_tokens_lifecycle_and_headers() {
+    let (_dir, _cfg, _state, app) = setup_app().await;
+    let cookie = login_admin(&app).await;
+
+    // Enable Giscus so we verify preview links explicitly suppress comments
+    let (st, _, _) = send_req(
+        &app,
+        json_req(
+            Method::PUT,
+            "/api/admin/settings",
+            Some(&cookie),
+            true,
+            json!({
+                "site_title": "TyPress",
+                "site_subtitle": "Sub",
+                "site_url": "https://blog.example.com",
+                "author_name": "Author",
+                "pdf_allowed_image_hosts": "img.saulchen.com",
+                "giscus_repo": "owner/repo",
+                "giscus_repo_id": "R_123",
+                "giscus_category": "General",
+                "giscus_category_id": "DIC_456",
+                "uploader_config": {}
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Create draft post
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Unpublished Draft Secret",
+                "slug": "draft-preview-demo",
+                "summary": "Review copy",
+                "source_typ": "= Draft Section\n\nSecret draft equation $E = m c^2$.\n",
+                "status": "draft",
+                "allow_pdf": true,
+                "allow_source": true
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let post_id = serde_json::from_slice::<Value>(&body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // Draft is 404 publicly
+    let (st, _, _) = send_req(
+        &app,
+        empty_req(Method::GET, "/posts/draft-preview-demo", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // GET /preview-token initially empty
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/admin/posts/{post_id}/preview-token"),
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(serde_json::from_slice::<Value>(&body).unwrap()["tokens"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // POST /preview-token creates a shareable token
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            &format!("/api/admin/posts/{post_id}/preview-token"),
+            Some(&cookie),
+            true,
+            json!({ "ttl_hours": 48 }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create preview token failed: {}", String::from_utf8_lossy(&body));
+    let created: Value = serde_json::from_slice(&body).unwrap();
+    let token = created["token"].as_str().expect("token string").to_string();
+    let preview_url = created["url"].as_str().expect("url string").to_string();
+    assert_eq!(preview_url, format!("/preview/{token}"));
+    assert!(!created["expires_at"].as_str().unwrap_or("").is_empty());
+
+    // GET /preview-token lists active token
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(
+            Method::GET,
+            &format!("/api/admin/posts/{post_id}/preview-token"),
+            Some(&cookie),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let listed = serde_json::from_slice::<Value>(&body).unwrap();
+    assert_eq!(listed["tokens"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["tokens"][0]["token"], token);
+
+    // Unauthenticated GET /preview/{token} renders draft with banner & strict headers
+    let (st, headers, body) =
+        send_req(&app, empty_req(Method::GET, &preview_url, None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        headers.get("x-robots-tag").and_then(|v| v.to_str().ok()),
+        Some("noindex, nofollow")
+    );
+    assert_eq!(
+        headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains(r#"class="preview-banner""#), "missing .preview-banner");
+    assert!(html.contains("Unpublished Draft Secret"));
+    assert!(html.contains("<math"));
+    assert!(
+        !html.contains(r#"id="giscus-container""#)
+            && !html.contains(r#"class="giscus-section""#)
+            && !html.contains(r#"data-repo="owner/repo""#),
+        "preview must suppress Giscus section and container"
+    );
+    assert!(!html.contains("下载 PDF"), "preview must disable PDF button");
+    assert!(!html.contains("源码 .typ"), "preview must disable source button");
+
+    // robots.txt disallows /preview/
+    let (st, _, robots_body) =
+        send_req(&app, empty_req(Method::GET, "/robots.txt", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8(robots_body)
+        .unwrap()
+        .contains("Disallow: /preview/"));
+
+    // DELETE /preview-token revokes all tokens
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(
+            Method::DELETE,
+            &format!("/api/admin/posts/{post_id}/preview-token"),
+            Some(&cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let revoked: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(revoked["ok"], true);
+    assert_eq!(revoked["revoked"], 1);
+
+    // Revoked token returns 404
+    let (st, _, _) = send_req(&app, empty_req(Method::GET, &preview_url, None, false)).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Unknown token returns 404
+    let (st, _, _) = send_req(
+        &app,
+        empty_req(Method::GET, "/preview/totally-unknown-token", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_account_security_password_change_and_session_management() {
+    // Part A: Env-managed password instance rejects password change with 400 & supports revoking other sessions
+    {
+        let (_dir, _cfg, _state, app) = setup_app().await;
+        let cookie_a = login_admin(&app).await;
+        let cookie_b = login_admin(&app).await;
+
+        let (st, _, body) = send_req(
+            &app,
+            empty_req(Method::GET, "/api/admin/account/sessions", Some(&cookie_a), false),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let sec: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sec["password_managed_by_env"], true);
+        let sessions = sec["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions.iter().filter(|s| s["is_current"] == true).count(), 1);
+        assert_eq!(sessions.iter().filter(|s| s["is_current"] == false).count(), 1);
+
+        // Env-managed password change -> 400
+        let (st, _, _) = send_req(
+            &app,
+            json_req(
+                Method::PUT,
+                "/api/admin/account/password",
+                Some(&cookie_a),
+                true,
+                json!({
+                    "current_password": TEST_ADMIN_PASS,
+                    "new_password": "new-password-should-fail-400"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Revoke other sessions keeps cookie_a valid and invalidates cookie_b
+        let (st, _, body) = send_req(
+            &app,
+            empty_req(
+                Method::DELETE,
+                "/api/admin/account/sessions/others",
+                Some(&cookie_a),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let rev: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rev["ok"], true);
+        assert_eq!(rev["revoked"], 1);
+
+        let (st_a, _, body_a) = send_req(
+            &app,
+            empty_req(Method::GET, "/api/admin/account/sessions", Some(&cookie_a), false),
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body_a).unwrap()["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let (st_b, _, _) = send_req(
+            &app,
+            empty_req(Method::GET, "/api/admin/account/sessions", Some(&cookie_b), false),
+        )
+        .await;
+        assert_eq!(st_b, StatusCode::UNAUTHORIZED);
+    }
+
+    // Part B: DB-managed password instance (admin_password: None, admin_password_hash: None)
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = test_config(&dir);
+        cfg.admin_password = None;
+        cfg.admin_password_hash = None;
+
+        // Seed an initial known DB password hash before bootstrap
+        let initial_pass = "initial-db-password-123";
+        let updated_pass = "rotated-db-password-456";
+        {
+            cfg.ensure_dirs().unwrap();
+            let pool = typress::db::init_pool(&cfg.db_path()).await.unwrap();
+            let initial_hash = auth::hash_password(initial_pass).unwrap();
+            queries::set_setting(&pool, auth::ADMIN_PASSWORD_HASH_SETTING, &initial_hash)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+
+        let state = bootstrap(&cfg).await.expect("bootstrap DB-managed app");
+        let app = build_app(state);
+
+        let (st1, c1) = login_with_credentials(&app, TEST_ADMIN_USER, initial_pass).await;
+        assert_eq!(st1, StatusCode::OK);
+        let cookie1 = c1.expect("cookie1");
+
+        let (st2, c2) = login_with_credentials(&app, TEST_ADMIN_USER, initial_pass).await;
+        assert_eq!(st2, StatusCode::OK);
+        let cookie2 = c2.expect("cookie2");
+
+        // Confirm password_managed_by_env == false
+        let (st, _, body) = send_req(
+            &app,
+            empty_req(Method::GET, "/api/admin/account/sessions", Some(&cookie1), false),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["password_managed_by_env"],
+            false
+        );
+
+        // Too-short new password (<8 chars) rejected with 400
+        let (st, _, _) = send_req(
+            &app,
+            json_req(
+                Method::PUT,
+                "/api/admin/account/password",
+                Some(&cookie1),
+                true,
+                json!({
+                    "current_password": initial_pass,
+                    "new_password": "short"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Wrong current password rejected with 400
+        let (st, _, _) = send_req(
+            &app,
+            json_req(
+                Method::PUT,
+                "/api/admin/account/password",
+                Some(&cookie1),
+                true,
+                json!({
+                    "current_password": "wrong-current-pass",
+                    "new_password": updated_pass
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Valid password change with revoke_other_sessions: true takes effect immediately without restart
+        let (st, _, body) = send_req(
+            &app,
+            json_req(
+                Method::PUT,
+                "/api/admin/account/password",
+                Some(&cookie1),
+                true,
+                json!({
+                    "current_password": initial_pass,
+                    "new_password": updated_pass,
+                    "revoke_other_sessions": true
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "password change failed: {}", String::from_utf8_lossy(&body));
+        let changed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(changed["ok"], true);
+        assert_eq!(changed["revoked"], 1);
+
+        // cookie2 revoked, cookie1 still valid
+        let (st_c2, _, _) = send_req(
+            &app,
+            empty_req(Method::GET, "/api/admin/posts", Some(&cookie2), false),
+        )
+        .await;
+        assert_eq!(st_c2, StatusCode::UNAUTHORIZED);
+        let (st_c1, _, _) = send_req(
+            &app,
+            empty_req(Method::GET, "/api/admin/posts", Some(&cookie1), false),
+        )
+        .await;
+        assert_eq!(st_c1, StatusCode::OK);
+
+        // Old password immediately rejected without restart
+        let (st_old, _) = login_with_credentials(&app, TEST_ADMIN_USER, initial_pass).await;
+        assert_eq!(st_old, StatusCode::UNAUTHORIZED);
+
+        // New password immediately accepted without restart
+        let (st_new, c_new) = login_with_credentials(&app, TEST_ADMIN_USER, updated_pass).await;
+        assert_eq!(st_new, StatusCode::OK);
+        assert!(c_new.is_some());
+
+        // Persisted across simulated restart (re-bootstrap same data_dir)
+        let restarted_state = bootstrap(&cfg).await.expect("re-bootstrap");
+        let restarted_app = build_app(restarted_state);
+        let (st_old_r, _) =
+            login_with_credentials(&restarted_app, TEST_ADMIN_USER, initial_pass).await;
+        assert_eq!(st_old_r, StatusCode::UNAUTHORIZED);
+        let (st_new_r, _) =
+            login_with_credentials(&restarted_app, TEST_ADMIN_USER, updated_pass).await;
+        assert_eq!(st_new_r, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn test_export_default_template_and_giscus_rendering() {
+    let (_dir, _cfg, _state, app) = setup_app().await;
+
+    // Unauthenticated access to new admin endpoints must return 401
+    for (method, path) in [
+        (Method::GET, "/api/admin/export"),
+        (Method::GET, "/api/admin/template/default"),
+        (Method::GET, "/api/admin/account/sessions"),
+        (Method::DELETE, "/api/admin/account/sessions/others"),
+        (Method::PUT, "/api/admin/account/password"),
+        (Method::GET, "/api/admin/posts/1/revisions"),
+        (Method::GET, "/api/admin/posts/1/preview-token"),
+    ] {
+        let (st, _, _) = send_req(&app, empty_req(method.clone(), path, None, true)).await;
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "expected 401 for unauthenticated {method} {path}"
+        );
+    }
+
+    let cookie = login_admin(&app).await;
+
+    // 1. GET /api/admin/template/default
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/api/admin/template/default", Some(&cookie), false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let def_tpl: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(def_tpl["typst_code"].as_str(), Some(DEFAULT_GLOBAL_TEMPLATE));
+    assert_eq!(def_tpl["custom_css"].as_str(), Some(DEFAULT_CUSTOM_CSS));
+    assert!(def_tpl["typst_code"].as_str().unwrap().contains("typress_doc"));
+
+    // 2. Configure Giscus settings & verify post vs standalone page vs preview rendering
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::PUT,
+            "/api/admin/settings",
+            Some(&cookie),
+            true,
+            json!({
+                "site_title": "TyPress Giscus",
+                "site_subtitle": "Sub",
+                "site_url": "https://blog.example.com",
+                "author_name": "Saul",
+                "pdf_allowed_image_hosts": "img.saulchen.com",
+                "giscus_repo": "somnus0917/typress",
+                "giscus_repo_id": "R_kgDO12345",
+                "giscus_category": "Announcements",
+                "giscus_category_id": "DIC_kwDO67890",
+                "uploader_config": {}
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "settings failed: {}", String::from_utf8_lossy(&body));
+    let saved_settings: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(saved_settings["giscus_repo"], "somnus0917/typress");
+    assert_eq!(saved_settings["giscus_repo_id"], "R_kgDO12345");
+    assert_eq!(saved_settings["giscus_category"], "Announcements");
+    assert_eq!(saved_settings["giscus_category_id"], "DIC_kwDO67890");
+
+    // Create a standalone page to verify Giscus is NOT rendered on pages
+    let (st, _, _) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Colophon",
+                "slug": "colophon",
+                "summary": "About this site",
+                "source_typ": "= Colophon\n\nStatic info.",
+                "status": "published",
+                "kind": "page"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Post page renders Giscus
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/posts/welcome-to-typress", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let post_html = String::from_utf8(body).unwrap();
+    assert!(post_html.contains(r#"id="giscus-container""#));
+    assert!(post_html.contains(r#"data-repo="somnus0917/typress""#));
+    assert!(post_html.contains(r#"data-repo-id="R_kgDO12345""#));
+    assert!(post_html.contains(r#"data-category="Announcements""#));
+    assert!(post_html.contains(r#"data-category-id="DIC_kwDO67890""#));
+    assert!(post_html.contains("typress-theme-change"));
+
+    // Standalone page does NOT render Giscus
+    let (st, _, body) = send_req(&app, empty_req(Method::GET, "/colophon", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    let page_html = String::from_utf8(body).unwrap();
+    assert!(!page_html.contains(r#"id="giscus-container""#));
+    assert!(!page_html.contains(r#"data-repo="somnus0917/typress""#));
+
+    // 3. GET /api/admin/export produces valid JSON backup with NO leaked secrets
+    let (st, headers, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/api/admin/export", Some(&cookie), false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("application/json"));
+    let cd = headers
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        cd.contains("attachment; filename=\"typress-export-") && cd.ends_with(".json\""),
+        "unexpected Content-Disposition: {cd}"
+    );
+    assert_eq!(
+        headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    let raw_export = String::from_utf8(body.clone()).unwrap();
+    assert!(
+        !raw_export.contains("super-secret-auth-code"),
+        "export leaked uploader auth_code!"
+    );
+    assert!(
+        !raw_export.contains("super-secret-api-token"),
+        "export leaked uploader api_token!"
+    );
+    assert!(
+        !raw_export.contains("$argon2"),
+        "export must never include admin password hash!"
+    );
+
+    let export_json: Value = serde_json::from_slice(&body).expect("valid JSON export bundle");
+    assert_eq!(export_json["format_version"], 1);
+    assert!(!export_json["exported_at"].as_str().unwrap_or("").is_empty());
+    assert_eq!(export_json["settings"]["site_title"], "TyPress Giscus");
+    assert_eq!(export_json["settings"]["giscus_repo"], "somnus0917/typress");
+    assert_eq!(
+        export_json["settings"]["uploader_config"]["auth_code"],
+        MASKED_SECRET
+    );
+    assert_eq!(
+        export_json["settings"]["uploader_config"]["api_token"],
+        MASKED_SECRET
+    );
+    assert!(!export_json["templates"].as_array().unwrap().is_empty());
+    let exported_posts = export_json["posts"].as_array().unwrap();
+    assert!(exported_posts.iter().any(|p| p["slug"] == "welcome-to-typress"));
+    assert!(exported_posts
+        .iter()
+        .any(|p| p["slug"] == "colophon" && p["kind"] == "page"));
+}
+
+#[tokio::test]
+async fn test_real_upgrade_migration_0001_to_0002_backfill_render_and_pdf() {
+    let data_dir = tempfile::tempdir().expect("create DATA_DIR");
+    let cfg = test_config(&data_dir);
+    cfg.ensure_dirs().unwrap();
+
+    // 1. Initialize a v1 SQLite database using ONLY migrations/0001_init.sql
+    let v1_migrations_dir = tempfile::tempdir().expect("create v1 migrations dir");
+    let init_sql = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/0001_init.sql"),
+    )
+    .expect("read migrations/0001_init.sql");
+    std::fs::write(v1_migrations_dir.path().join("0001_init.sql"), init_sql).unwrap();
+
+    let db_url = format!("sqlite://{}", cfg.db_path().to_string_lossy());
+    let opts = SqliteConnectOptions::from_str(&db_url)
+        .unwrap()
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let legacy_pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(opts)
+        .await
+        .expect("connect legacy sqlite");
+
+    let v1_migrator = sqlx::migrate::Migrator::new(v1_migrations_dir.path())
+        .await
+        .expect("load v1 migrator");
+    v1_migrator
+        .run(&legacy_pool)
+        .await
+        .expect("apply 0001_init.sql");
+
+    // Verify 0002 schema does not exist yet
+    let fts_exists: i64 = sqlx::query(
+        "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name = 'posts_fts'",
+    )
+    .fetch_one(&legacy_pool)
+    .await
+    .unwrap()
+    .get("cnt");
+    assert_eq!(fts_exists, 0);
+
+    // Seed legacy v1 template (WITHOUT typress_doc), legacy setting, and pre-existing post
+    let legacy_ts = "2025-11-11T11:11:11+00:00";
+    sqlx::query(
+        "INSERT INTO templates (typst_code, custom_css, note, is_active, created_at) \
+         VALUES (?, ?, ?, 1, ?)",
+    )
+    .bind(LEGACY_TEMPLATE_WITHOUT_TYPRESS_DOC)
+    .bind("/* legacy-prod-css */")
+    .bind("Legacy Volcengine v1 template")
+    .bind(legacy_ts)
+    .execute(&legacy_pool)
+    .await
+    .unwrap();
+
+    sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)")
+        .bind("site_title")
+        .bind("Volcengine Legacy Blog")
+        .bind(legacy_ts)
+        .execute(&legacy_pool)
+        .await
+        .unwrap();
+
+    let legacy_source = "= 遗留文章标题\n\nThis is a legacy Volcengine post discussing 量子计算 and backfill-sentinel-xyz.\n\n#callout(kind: \"note\")[Legacy callout still renders.]\n";
+    let legacy_html = "<style>.ignore-css-token { color: red; }</style><h1 id=\"h-legacy\">遗留文章标题</h1><p>This is a legacy Volcengine post discussing <em>量子计算</em> and <strong>backfill-sentinel-xyz</strong>.</p>";
+    sqlx::query(
+        "INSERT INTO posts (slug, title, summary, source_typ, rendered_html, toc_json, status, \
+                            allow_pdf, template_version, content_hash, published_at, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, 'published', 1, 1, 'legacy-hash', ?, ?, ?)",
+    )
+    .bind("legacy-volcengine-post")
+    .bind("遗留生产文章")
+    .bind("迁移前已存在的文章摘要")
+    .bind(legacy_source)
+    .bind(legacy_html)
+    .bind(r#"[{"level":1,"id":"h-legacy","text":"遗留文章标题"}]"#)
+    .bind(legacy_ts)
+    .bind(legacy_ts)
+    .bind(legacy_ts)
+    .execute(&legacy_pool)
+    .await
+    .unwrap();
+
+    legacy_pool.close().await;
+
+    // 2. Run full TyPress bootstrap(&cfg) -> applies 0002_features.sql and runs backfill_search_index
+    let state = bootstrap(&cfg)
+        .await
+        .expect("bootstrap upgrade from 0001_init.sql to 0002_features.sql must succeed");
+    let app = build_app(state.clone());
+
+    // Confirm both migrations are recorded
+    let mig_count: i64 = sqlx::query("SELECT COUNT(*) AS cnt FROM _sqlx_migrations WHERE success = 1")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+        .get("cnt");
+    assert_eq!(mig_count, 2, "expected 0001 and 0002 migrations applied");
+
+    // Confirm legacy post defaulted new columns cleanly and backfilled plain_text (stripping <style>)
+    let upgraded = queries::get_post_by_slug(&state.pool, "legacy-volcengine-post")
+        .await
+        .unwrap()
+        .expect("legacy post exists after migration");
+    assert_eq!(upgraded.post.kind, "post");
+    assert_eq!(upgraded.post.pinned, 0);
+    assert_eq!(upgraded.post.allow_source, 0);
+    assert!(upgraded.post.plain_text.contains("backfill-sentinel-xyz"));
+    assert!(upgraded.post.plain_text.contains("量子计算"));
+    assert!(
+        !upgraded.post.plain_text.contains("ignore-css-token"),
+        "backfill must strip <style> blocks from plain_text: {}",
+        upgraded.post.plain_text
+    );
+
+    // 3. Legacy post is immediately searchable via `/api/search` (FTS5 >=3 chars & 2-char Chinese LIKE)
+    for query in [
+        "backfill-sentinel-xyz",
+        "%E9%87%8F%E5%AD%90%E8%AE%A1%E7%AE%97", // 量子计算 (4 chars -> FTS5)
+        "%E9%81%97%E7%95%99",                   // 遗留 (2 chars -> LIKE)
+    ] {
+        let (st, _, body) = send_req(
+            &app,
+            empty_req(Method::GET, &format!("/api/search?q={query}"), None, false),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        let hits = res["results"].as_array().unwrap();
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected legacy post to be searchable for `{query}`, got: {res}"
+        );
+        assert_eq!(hits[0]["slug"], "legacy-volcengine-post");
+    }
+
+    // 4. Legacy post renders HTML and exports valid PDF using the legacy template (no typress_doc)
+    let (st, _, html_body) = send_req(
+        &app,
+        empty_req(Method::GET, "/posts/legacy-volcengine-post", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let html = String::from_utf8(html_body).unwrap();
+    assert!(html.contains("Volcengine Legacy Blog"));
+    assert!(html.contains("legacy-prod-css"));
+    assert!(html.contains("遗留生产文章"));
+
+    let (st, headers, pdf_body) = send_req(
+        &app,
+        empty_req(Method::GET, "/posts/legacy-volcengine-post/pdf", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "PDF export failed on migrated legacy post");
+    assert_eq!(
+        headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/pdf")
+    );
+    assert!(
+        pdf_body.starts_with(b"%PDF-"),
+        "migrated legacy post PDF must start with %PDF-"
+    );
+}

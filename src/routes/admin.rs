@@ -1,23 +1,46 @@
 use std::sync::atomic::Ordering;
 
+use argon2::password_hash::rand_core::{OsRng, RngCore};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use chrono::Utc;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth;
 use crate::db::models::{NewPost, PostFilter, SiteSettings, UpdatePost};
 use crate::db::queries;
-use crate::typst_engine::{remote_images, TypstEngine};
+use crate::typst_engine::html_post::extract_plain_text_from_html;
+use crate::typst_engine::{remote_images, DocMeta, TypstEngine};
 use crate::uploader::{self, UploaderConfig};
-use crate::{AppState, RecompileFailure, RecompileStatus};
+use crate::{
+    AppState, RecompileFailure, RecompileStatus, DEFAULT_CUSTOM_CSS, DEFAULT_GLOBAL_TEMPLATE,
+};
+
+const RESERVED_PAGE_SLUGS: &[&str] = &[
+    "admin",
+    "api",
+    "posts",
+    "p",
+    "archives",
+    "tags",
+    "search",
+    "preview",
+    "static",
+    "rss.xml",
+    "feed.xml",
+    "sitemap.xml",
+    "robots.txt",
+    "healthz",
+];
 
 pub fn router(state: AppState) -> Router<AppState> {
     let upload_limit = state.config.max_upload_bytes().saturating_add(1024 * 1024);
@@ -32,9 +55,25 @@ pub fn router(state: AppState) -> Router<AppState> {
             "/api/admin/posts/{id}",
             get(get_post).put(update_post).delete(delete_post),
         )
+        .route("/api/admin/posts/{id}/revisions", get(list_revisions))
+        .route(
+            "/api/admin/posts/{id}/revisions/{rev_id}",
+            get(get_revision),
+        )
+        .route(
+            "/api/admin/posts/{id}/revisions/{rev_id}/restore",
+            post(restore_revision),
+        )
+        .route(
+            "/api/admin/posts/{id}/preview-token",
+            get(list_preview_tokens)
+                .post(create_preview_token)
+                .delete(revoke_preview_tokens),
+        )
         .route("/api/admin/preview", post(preview_html))
         .route("/api/admin/preview/pdf", post(preview_pdf))
         .route("/api/admin/template", get(get_template).put(update_template))
+        .route("/api/admin/template/default", get(get_default_template))
         .route(
             "/api/admin/template/rollback/{version}",
             post(rollback_template),
@@ -45,6 +84,13 @@ pub fn router(state: AppState) -> Router<AppState> {
             get(get_settings).put(update_settings),
         )
         .route("/api/admin/settings/test-uploader", post(test_uploader))
+        .route("/api/admin/account/sessions", get(list_sessions))
+        .route(
+            "/api/admin/account/sessions/others",
+            delete(revoke_other_sessions),
+        )
+        .route("/api/admin/account/password", put(change_password))
+        .route("/api/admin/export", get(export_all))
         .merge(upload_route)
         .route_layer(middleware::from_fn_with_state(state, admin_guard))
 }
@@ -89,6 +135,7 @@ async fn admin_guard(State(state): State<AppState>, req: Request, next: Next) ->
 #[derive(Debug, Deserialize)]
 struct AdminPostsQuery {
     status: Option<String>,
+    kind: Option<String>,
     tag: Option<String>,
     q: Option<String>,
     page: Option<i64>,
@@ -101,8 +148,15 @@ async fn list_posts(
 ) -> Response {
     let page = query.page.unwrap_or(1).max(1);
     let per_page = query.per_page.unwrap_or(20).clamp(1, 100);
+    let kind = query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| matches!(*k, "post" | "page"))
+        .map(str::to_string);
     let filter = PostFilter {
         status: query.status,
+        kind,
         tag: query.tag,
         q: query.q,
         page,
@@ -164,8 +218,14 @@ struct PostPayload {
     source_typ: String,
     #[serde(default = "default_status")]
     status: String,
+    #[serde(default = "default_kind")]
+    kind: String,
+    #[serde(default)]
+    pinned: bool,
     #[serde(default = "default_true")]
     allow_pdf: bool,
+    #[serde(default)]
+    allow_source: bool,
     #[serde(default)]
     tags: Vec<String>,
     published_at: Option<String>,
@@ -173,6 +233,10 @@ struct PostPayload {
 
 fn default_status() -> String {
     "draft".to_string()
+}
+
+fn default_kind() -> String {
+    "post".to_string()
 }
 
 fn default_true() -> bool {
@@ -215,6 +279,35 @@ fn normalize_status(raw: &str) -> &'static str {
     }
 }
 
+fn normalize_kind(raw: &str) -> &'static str {
+    if raw.trim().eq_ignore_ascii_case("page") {
+        "page"
+    } else {
+        "post"
+    }
+}
+
+fn is_reserved_page_slug(slug: &str) -> bool {
+    let lower = slug.trim().to_ascii_lowercase();
+    RESERVED_PAGE_SLUGS.contains(&lower.as_str())
+}
+
+fn normalize_published_at(raw: Option<String>) -> Result<Option<String>, String> {
+    match raw {
+        None => Ok(None),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let dt = DateTime::parse_from_rfc3339(trimmed).map_err(|_| {
+                "Invalid published_at timestamp (expected RFC3339 format)".to_string()
+            })?;
+            Ok(Some(dt.with_timezone(&Utc).to_rfc3339()))
+        }
+    }
+}
+
 async fn create_post(State(state): State<AppState>, Json(payload): Json<PostPayload>) -> Response {
     let title = payload.title.trim().to_string();
     if title.is_empty() {
@@ -227,6 +320,24 @@ async fn create_post(State(state): State<AppState>, Json(payload): Json<PostPayl
 
     let slug = sanitize_slug(&payload.slug, &title);
     let status = normalize_status(&payload.status).to_string();
+    let kind = normalize_kind(&payload.kind).to_string();
+
+    if kind == "page" && (is_reserved_page_slug(&slug) || is_reserved_page_slug(&payload.slug)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Slug '{}' is reserved and cannot be used for a standalone page", slug)
+            })),
+        )
+            .into_response();
+    }
+
+    let published_at = match normalize_published_at(payload.published_at) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+        }
+    };
 
     let active_tpl = match queries::get_active_template(&state.pool).await {
         Ok(Some(t)) => t,
@@ -239,9 +350,25 @@ async fn create_post(State(state): State<AppState>, Json(payload): Json<PostPayl
         }
     };
 
+    let chrome = crate::routes::public::load_site_chrome(&state).await;
+    let now_date = Utc::now().format("%Y-%m-%d").to_string();
+    let pub_date = published_at
+        .as_deref()
+        .map(crate::routes::public::format_date_display)
+        .unwrap_or_else(|| now_date.clone());
+    let meta = DocMeta {
+        title: title.clone(),
+        summary: payload.summary.clone(),
+        author: chrome.settings.author_name.clone(),
+        published_at: pub_date,
+        updated_at: now_date,
+        slug: slug.clone(),
+        tags: payload.tags.clone(),
+    };
+
     let compiled = state
         .engine
-        .compile_html(&payload.source_typ, &active_tpl.typst_code)
+        .compile_html_with_meta(&payload.source_typ, &active_tpl.typst_code, &meta)
         .await;
     if !compiled.ok && status == "published" {
         return (
@@ -255,6 +382,7 @@ async fn create_post(State(state): State<AppState>, Json(payload): Json<PostPayl
     }
 
     let toc_json = serde_json::to_string(&compiled.toc).unwrap_or_else(|_| "[]".to_string());
+    let plain_text = extract_plain_text_from_html(&compiled.html);
     let content_hash = TypstEngine::compute_content_hash(&payload.source_typ, active_tpl.version);
 
     let input = NewPost {
@@ -265,25 +393,32 @@ async fn create_post(State(state): State<AppState>, Json(payload): Json<PostPayl
         rendered_html: compiled.html,
         toc_json,
         status,
+        kind,
+        pinned: payload.pinned,
         allow_pdf: payload.allow_pdf,
+        allow_source: payload.allow_source,
+        plain_text,
         template_version: active_tpl.version,
         content_hash,
-        published_at: payload.published_at,
+        published_at,
         tags: payload.tags,
     };
 
     match queries::create_post(&state.pool, &input).await {
-        Ok(created) => (
-            StatusCode::CREATED,
-            Json(json!({
-                "post": created,
-                "diagnostics": compiled.diagnostics,
-                "compiled_ok": compiled.ok,
-                "id": created.post.id,
-                "slug": created.post.slug,
-            })),
-        )
-            .into_response(),
+        Ok(created) => {
+            state.invalidate_site_cache();
+            (
+                StatusCode::CREATED,
+                Json(json!({
+                    "post": created,
+                    "diagnostics": compiled.diagnostics,
+                    "compiled_ok": compiled.ok,
+                    "id": created.post.id,
+                    "slug": created.post.slug,
+                })),
+            )
+                .into_response()
+        }
         Err(err) => {
             let msg = err.to_string();
             let status_code = if msg.contains("UNIQUE constraint") {
@@ -331,6 +466,24 @@ async fn update_post(
     let old_slug = existing.post.slug.clone();
     let slug = sanitize_slug(&payload.slug, &title);
     let status = normalize_status(&payload.status).to_string();
+    let kind = normalize_kind(&payload.kind).to_string();
+
+    if kind == "page" && (is_reserved_page_slug(&slug) || is_reserved_page_slug(&payload.slug)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Slug '{}' is reserved and cannot be used for a standalone page", slug)
+            })),
+        )
+            .into_response();
+    }
+
+    let published_at = match normalize_published_at(payload.published_at) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+        }
+    };
 
     let active_tpl = match queries::get_active_template(&state.pool).await {
         Ok(Some(t)) => t,
@@ -343,9 +496,25 @@ async fn update_post(
         }
     };
 
+    let chrome = crate::routes::public::load_site_chrome(&state).await;
+    let now_date = Utc::now().format("%Y-%m-%d").to_string();
+    let pub_raw = published_at
+        .as_deref()
+        .or(existing.post.published_at.as_deref())
+        .unwrap_or(&existing.post.created_at);
+    let meta = DocMeta {
+        title: title.clone(),
+        summary: payload.summary.clone(),
+        author: chrome.settings.author_name.clone(),
+        published_at: crate::routes::public::format_date_display(pub_raw),
+        updated_at: now_date,
+        slug: slug.clone(),
+        tags: payload.tags.clone(),
+    };
+
     let compiled = state
         .engine
-        .compile_html(&payload.source_typ, &active_tpl.typst_code)
+        .compile_html_with_meta(&payload.source_typ, &active_tpl.typst_code, &meta)
         .await;
     if !compiled.ok && status == "published" {
         return (
@@ -359,6 +528,7 @@ async fn update_post(
     }
 
     let toc_json = serde_json::to_string(&compiled.toc).unwrap_or_else(|_| "[]".to_string());
+    let plain_text = extract_plain_text_from_html(&compiled.html);
     let content_hash = TypstEngine::compute_content_hash(&payload.source_typ, active_tpl.version);
 
     let input = UpdatePost {
@@ -369,10 +539,14 @@ async fn update_post(
         rendered_html: compiled.html,
         toc_json,
         status,
+        kind,
+        pinned: payload.pinned,
         allow_pdf: payload.allow_pdf,
+        allow_source: payload.allow_source,
+        plain_text,
         template_version: active_tpl.version,
         content_hash,
-        published_at: payload.published_at,
+        published_at,
         tags: payload.tags,
     };
 
@@ -382,6 +556,7 @@ async fn update_post(
             if old_slug != updated.post.slug {
                 state.engine.invalidate_pdf_cache_for_slug(&updated.post.slug);
             }
+            state.invalidate_site_cache();
             (
                 StatusCode::OK,
                 Json(json!({
@@ -415,6 +590,7 @@ async fn delete_post(State(state): State<AppState>, Path(id): Path<i64>) -> Resp
     match queries::delete_post(&state.pool, id).await {
         Ok(Some(deleted)) => {
             state.engine.invalidate_pdf_cache_for_slug(&deleted.slug);
+            state.invalidate_site_cache();
             (StatusCode::OK, Json(json!({ "ok": true, "deleted_id": id }))).into_response()
         }
         Ok(None) => (
@@ -430,14 +606,365 @@ async fn delete_post(State(state): State<AppState>, Path(id): Path<i64>) -> Resp
     }
 }
 
+async fn list_revisions(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match queries::get_post_by_id(&state.pool, id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Post not found" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response();
+        }
+    }
+
+    match queries::list_post_revisions(&state.pool, id, 30).await {
+        Ok(revisions) => (StatusCode::OK, Json(json!({ "revisions": revisions }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Database error: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_revision(
+    State(state): State<AppState>,
+    Path((id, rev_id)): Path<(i64, i64)>,
+) -> Response {
+    match queries::get_post_revision(&state.pool, id, rev_id).await {
+        Ok(Some(rev)) => (StatusCode::OK, Json(rev)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Revision not found" })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Database error: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn restore_revision(
+    State(state): State<AppState>,
+    Path((id, rev_id)): Path<(i64, i64)>,
+) -> Response {
+    let existing = match queries::get_post_by_id(&state.pool, id).await {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Post not found" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let rev = match queries::get_post_revision(&state.pool, id, rev_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Revision not found" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let active_tpl = match queries::get_active_template(&state.pool).await {
+        Ok(Some(t)) => t,
+        _ => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Active template not found" })),
+            )
+                .into_response();
+        }
+    };
+
+    let chrome = crate::routes::public::load_site_chrome(&state).await;
+    let tag_names: Vec<String> = existing.tags.iter().map(|t| t.name.clone()).collect();
+    let pub_raw = existing
+        .post
+        .published_at
+        .as_deref()
+        .unwrap_or(&existing.post.created_at);
+    let meta = DocMeta {
+        title: rev.title.clone(),
+        summary: rev.summary.clone(),
+        author: chrome.settings.author_name.clone(),
+        published_at: crate::routes::public::format_date_display(pub_raw),
+        updated_at: Utc::now().format("%Y-%m-%d").to_string(),
+        slug: existing.post.slug.clone(),
+        tags: tag_names.clone(),
+    };
+
+    let compiled = state
+        .engine
+        .compile_html_with_meta(&rev.source_typ, &active_tpl.typst_code, &meta)
+        .await;
+    if !compiled.ok && existing.post.status == "published" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Typst compilation failed for restored revision",
+                "diagnostics": compiled.diagnostics,
+            })),
+        )
+            .into_response();
+    }
+
+    let toc_json = serde_json::to_string(&compiled.toc).unwrap_or_else(|_| "[]".to_string());
+    let plain_text = extract_plain_text_from_html(&compiled.html);
+    let content_hash = TypstEngine::compute_content_hash(&rev.source_typ, active_tpl.version);
+
+    let input = UpdatePost {
+        slug: existing.post.slug.clone(),
+        title: rev.title,
+        summary: rev.summary,
+        source_typ: rev.source_typ,
+        rendered_html: compiled.html,
+        toc_json,
+        status: existing.post.status.clone(),
+        kind: existing.post.kind.clone(),
+        pinned: existing.post.pinned != 0,
+        allow_pdf: existing.post.allow_pdf != 0,
+        allow_source: existing.post.allow_source != 0,
+        plain_text,
+        template_version: active_tpl.version,
+        content_hash,
+        published_at: existing.post.published_at.clone(),
+        tags: tag_names,
+    };
+
+    match queries::update_post(&state.pool, id, &input).await {
+        Ok(Some(updated)) => {
+            state
+                .engine
+                .invalidate_pdf_cache_for_slug(&existing.post.slug);
+            state.invalidate_site_cache();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "post": updated,
+                    "diagnostics": compiled.diagnostics,
+                })),
+            )
+                .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Post not found" })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Database error: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+fn generate_preview_token() -> String {
+    let mut raw = [0u8; 24];
+    OsRng.fill_bytes(&mut raw);
+    URL_SAFE_NO_PAD.encode(raw)
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CreatePreviewTokenRequest {
+    ttl_hours: Option<i64>,
+}
+
+async fn list_preview_tokens(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match queries::get_post_by_id(&state.pool, id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Post not found" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response();
+        }
+    }
+
+    match queries::list_valid_preview_tokens_for_post(&state.pool, id).await {
+        Ok(tokens) => {
+            let items: Vec<Value> = tokens
+                .into_iter()
+                .map(|t| {
+                    let url = format!("/preview/{}", t.token);
+                    json!({
+                        "token": t.token,
+                        "url": url,
+                        "expires_at": t.expires_at,
+                        "created_at": t.created_at,
+                    })
+                })
+                .collect();
+            (StatusCode::OK, Json(json!({ "tokens": items }))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Database error: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_preview_token(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> Response {
+    match queries::get_post_by_id(&state.pool, id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Post not found" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response();
+        }
+    }
+
+    let payload: CreatePreviewTokenRequest = if body.is_empty() {
+        CreatePreviewTokenRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let ttl_hours = payload.ttl_hours.unwrap_or(72).clamp(1, 720);
+    let token = generate_preview_token();
+    let expires_at = (Utc::now() + Duration::hours(ttl_hours)).to_rfc3339();
+
+    match queries::create_preview_token(&state.pool, id, &token, &expires_at).await {
+        Ok(created) => {
+            let url = format!("/preview/{}", created.token);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "token": created.token,
+                    "url": url,
+                    "expires_at": created.expires_at,
+                    "created_at": created.created_at,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Database error: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn revoke_preview_tokens(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match queries::get_post_by_id(&state.pool, id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Post not found" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response();
+        }
+    }
+
+    match queries::delete_preview_tokens_for_post(&state.pool, id).await {
+        Ok(revoked) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "revoked": revoked })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Database error: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct PreviewRequest {
     #[serde(default)]
-    #[allow(dead_code)]
     title: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    published_at: Option<String>,
     #[serde(default)]
     source_typ: String,
     template_code: Option<String>,
+}
+
+fn build_preview_doc_meta(payload: &PreviewRequest, author_name: &str) -> DocMeta {
+    let published_at = payload
+        .published_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::routes::public::format_date_display)
+        .unwrap_or_default();
+    let updated_at = Utc::now().format("%Y-%m-%d").to_string();
+    DocMeta {
+        title: payload.title.trim().to_string(),
+        summary: payload.summary.trim().to_string(),
+        author: author_name.to_string(),
+        published_at,
+        updated_at,
+        slug: payload.slug.trim().to_string(),
+        tags: payload.tags.clone(),
+    }
 }
 
 async fn resolve_preview_template(state: &AppState, override_code: Option<&str>) -> anyhow::Result<String> {
@@ -465,11 +992,12 @@ async fn preview_html(
         }
     };
 
+    let chrome = crate::routes::public::load_site_chrome(&state).await;
+    let meta = build_preview_doc_meta(&payload, &chrome.settings.author_name);
     let out = state
         .engine
-        .compile_html(&payload.source_typ, &tpl_code)
+        .compile_html_with_meta(&payload.source_typ, &tpl_code, &meta)
         .await;
-    let chrome = crate::routes::public::load_site_chrome(&state).await;
     (
         StatusCode::OK,
         Json(json!({
@@ -502,10 +1030,11 @@ async fn preview_pdf(
         .await
         .unwrap_or_default();
     let allowed_hosts = remote_images::parse_allowed_hosts(&settings.pdf_allowed_image_hosts);
+    let meta = build_preview_doc_meta(&payload, &settings.author_name);
 
     let out = state
         .engine
-        .compile_pdf(&payload.source_typ, &tpl_code, &allowed_hosts)
+        .compile_pdf_with_meta(&payload.source_typ, &tpl_code, &allowed_hosts, &meta)
         .await;
 
     if !out.ok {
@@ -528,6 +1057,17 @@ async fn preview_pdf(
         HeaderValue::from_static("inline; filename=\"preview.pdf\""),
     );
     resp
+}
+
+async fn get_default_template() -> Response {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "typst_code": DEFAULT_GLOBAL_TEMPLATE,
+            "custom_css": DEFAULT_CUSTOM_CSS,
+        })),
+    )
+        .into_response()
 }
 
 async fn get_template(State(state): State<AppState>) -> Response {
@@ -741,6 +1281,10 @@ fn spawn_recompile_all(state: AppState, version: i64, template_code: String) -> 
             }
         };
 
+        let settings = queries::get_site_settings(&state.pool)
+            .await
+            .unwrap_or_default();
+
         {
             let mut status = state.recompile_status.write();
             if is_recompile_stale(&state, generation) {
@@ -754,9 +1298,14 @@ fn spawn_recompile_all(state: AppState, version: i64, template_code: String) -> 
                 return;
             }
 
+            let tags = queries::get_tags_for_post(&state.pool, post.id)
+                .await
+                .unwrap_or_default();
+            let meta = crate::routes::public::build_doc_meta(&post, &tags, &settings);
+
             let compiled = state
                 .engine
-                .compile_html(&post.source_typ, &template_code)
+                .compile_html_with_meta(&post.source_typ, &template_code, &meta)
                 .await;
 
             if is_recompile_stale(&state, generation) {
@@ -766,12 +1315,14 @@ fn spawn_recompile_all(state: AppState, version: i64, template_code: String) -> 
             if compiled.ok {
                 let toc_json =
                     serde_json::to_string(&compiled.toc).unwrap_or_else(|_| "[]".to_string());
+                let plain_text = extract_plain_text_from_html(&compiled.html);
                 let content_hash = TypstEngine::compute_content_hash(&post.source_typ, version);
                 if let Err(err) = queries::update_post_compiled(
                     &state.pool,
                     post.id,
                     &compiled.html,
                     &toc_json,
+                    &plain_text,
                     version,
                     &content_hash,
                 )
@@ -820,6 +1371,8 @@ fn spawn_recompile_all(state: AppState, version: i64, template_code: String) -> 
             }
             status.done += 1;
         }
+
+        state.invalidate_site_cache();
 
         let mut status = state.recompile_status.write();
         if state.recompile_generation.load(Ordering::SeqCst) == generation {
@@ -976,6 +1529,10 @@ async fn get_settings(State(state): State<AppState>) -> Response {
             "site_url": settings.site_url,
             "author_name": settings.author_name,
             "pdf_allowed_image_hosts": settings.pdf_allowed_image_hosts,
+            "giscus_repo": settings.giscus_repo,
+            "giscus_repo_id": settings.giscus_repo_id,
+            "giscus_category": settings.giscus_category,
+            "giscus_category_id": settings.giscus_category_id,
             "uploader_config": masked,
         })),
     )
@@ -990,6 +1547,14 @@ struct UpdateSettingsRequest {
     author_name: String,
     pdf_allowed_image_hosts: String,
     uploader_config: Value,
+    #[serde(default)]
+    giscus_repo: Option<String>,
+    #[serde(default)]
+    giscus_repo_id: Option<String>,
+    #[serde(default)]
+    giscus_category: Option<String>,
+    #[serde(default)]
+    giscus_category_id: Option<String>,
 }
 
 async fn update_settings(
@@ -1032,6 +1597,18 @@ async fn update_settings(
         author_name: payload.author_name.trim().to_string(),
         pdf_allowed_image_hosts: payload.pdf_allowed_image_hosts.trim().to_string(),
         uploader_config: uploader_json,
+        giscus_repo: payload.giscus_repo.unwrap_or_default().trim().to_string(),
+        giscus_repo_id: payload.giscus_repo_id.unwrap_or_default().trim().to_string(),
+        giscus_category: payload
+            .giscus_category
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        giscus_category_id: payload
+            .giscus_category_id
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
     };
 
     if let Err(err) = queries::save_site_settings(&state.pool, &updated).await {
@@ -1053,6 +1630,10 @@ async fn update_settings(
             "site_url": updated.site_url,
             "author_name": updated.author_name,
             "pdf_allowed_image_hosts": updated.pdf_allowed_image_hosts,
+            "giscus_repo": updated.giscus_repo,
+            "giscus_repo_id": updated.giscus_repo_id,
+            "giscus_category": updated.giscus_category,
+            "giscus_category_id": updated.giscus_category_id,
             "uploader_config": incoming_uploader.masked(),
         })),
     )
@@ -1102,6 +1683,238 @@ async fn test_uploader(State(state): State<AppState>, body: Bytes) -> Response {
     (StatusCode::OK, Json(res)).into_response()
 }
 
+async fn list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let current_hash =
+        auth::extract_session_token_from_headers(&headers).map(|t| auth::hash_session_token(&t));
+    let password_managed_by_env =
+        state.config.admin_password.is_some() || state.config.admin_password_hash.is_some();
+
+    match queries::list_valid_sessions(&state.pool).await {
+        Ok(sessions) => {
+            let items: Vec<Value> = sessions
+                .into_iter()
+                .map(|s| {
+                    let id_prefix: String = s.token_hash.chars().take(12).collect();
+                    let is_current = current_hash.as_deref() == Some(s.token_hash.as_str());
+                    json!({
+                        "id_prefix": id_prefix,
+                        "created_at": s.created_at,
+                        "expires_at": s.expires_at,
+                        "is_current": is_current,
+                    })
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "password_managed_by_env": password_managed_by_env,
+                    "sessions": items,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Database error: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn revoke_other_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(token) = auth::extract_session_token_from_headers(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Authentication required" })),
+        )
+            .into_response();
+    };
+    let current_hash = auth::hash_session_token(&token);
+
+    match queries::delete_other_sessions(&state.pool, &current_hash).await {
+        Ok(revoked) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "revoked": revoked })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Database error: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ChangePasswordRequest {
+    current_password: String,
+    new_password: String,
+    #[serde(default)]
+    revoke_other_sessions: bool,
+}
+
+async fn change_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<ChangePasswordRequest>,
+) -> Response {
+    if state.config.admin_password.is_some() || state.config.admin_password_hash.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "Admin password is managed via environment variables (ADMIN_PASSWORD / ADMIN_PASSWORD_HASH)"
+            })),
+        )
+            .into_response();
+    }
+
+    if payload.new_password.len() < 8 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "New password must be at least 8 characters long" })),
+        )
+            .into_response();
+    }
+    if payload.new_password.len() > 256 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "New password must be at most 256 characters long" })),
+        )
+            .into_response();
+    }
+
+    let current_hash = state.admin_password_hash.read().clone();
+    if !auth::verify_password(&payload.current_password, &current_hash) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Current password is incorrect" })),
+        )
+            .into_response();
+    }
+
+    let new_hash = match auth::hash_password(&payload.new_password) {
+        Ok(h) => h,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Failed to hash password: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Err(err) =
+        queries::set_setting(&state.pool, auth::ADMIN_PASSWORD_HASH_SETTING, &new_hash).await
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Failed to save password: {err}") })),
+        )
+            .into_response();
+    }
+
+    *state.admin_password_hash.write() = new_hash;
+
+    let mut revoked: u64 = 0;
+    if payload.revoke_other_sessions {
+        if let Some(token) = auth::extract_session_token_from_headers(&headers) {
+            let current_token_hash = auth::hash_session_token(&token);
+            if let Ok(count) =
+                queries::delete_other_sessions(&state.pool, &current_token_hash).await
+            {
+                revoked = count;
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "revoked": revoked })),
+    )
+        .into_response()
+}
+
+async fn export_all(State(state): State<AppState>) -> Response {
+    let settings = match queries::get_site_settings(&state.pool).await {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    let templates = match queries::list_all_templates(&state.pool).await {
+        Ok(t) => t,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    let posts = match queries::list_all_posts_with_tags(&state.pool).await {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let uploader_cfg: UploaderConfig =
+        serde_json::from_str(&settings.uploader_config).unwrap_or_default();
+    let masked_uploader = uploader_cfg.masked();
+    let now = Utc::now();
+
+    let export_payload = json!({
+        "format_version": 1,
+        "exported_at": now.to_rfc3339(),
+        "settings": {
+            "site_title": settings.site_title,
+            "site_subtitle": settings.site_subtitle,
+            "site_url": settings.site_url,
+            "author_name": settings.author_name,
+            "pdf_allowed_image_hosts": settings.pdf_allowed_image_hosts,
+            "giscus_repo": settings.giscus_repo,
+            "giscus_repo_id": settings.giscus_repo_id,
+            "giscus_category": settings.giscus_category,
+            "giscus_category_id": settings.giscus_category_id,
+            "uploader_config": masked_uploader,
+        },
+        "templates": templates,
+        "posts": posts,
+    });
+
+    let body = match serde_json::to_vec_pretty(&export_payload) {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Serialization error: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let filename = format!("typress-export-{}.json", now.format("%Y%m%d"));
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
+    }
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1125,5 +1938,41 @@ mod tests {
         );
         assert_eq!(sniff_image_mime(b"<!DOCTYPE html><html><svg></svg></html>"), None);
         assert_eq!(sniff_image_mime(b"<script>alert(1)</script>"), None);
+    }
+
+    #[test]
+    fn reserved_page_slugs_are_rejected() {
+        for slug in [
+            "admin",
+            "API",
+            "posts",
+            "p",
+            "archives",
+            "tags",
+            "search",
+            "preview",
+            "static",
+            "rss.xml",
+            "feed.xml",
+            "sitemap.xml",
+            "robots.txt",
+            "healthz",
+        ] {
+            assert!(is_reserved_page_slug(slug), "expected {slug} to be reserved");
+        }
+        assert!(!is_reserved_page_slug("about"));
+        assert!(!is_reserved_page_slug("now"));
+        assert!(!is_reserved_page_slug("links"));
+    }
+
+    #[test]
+    fn normalize_published_at_handles_empty_offsets_and_invalid() {
+        assert_eq!(normalize_published_at(None).unwrap(), None);
+        assert_eq!(normalize_published_at(Some("   ".to_string())).unwrap(), None);
+        let normalized = normalize_published_at(Some("2026-06-01T16:30:00+08:00".to_string()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(normalized, "2026-06-01T08:30:00+00:00");
+        assert!(normalize_published_at(Some("not-a-timestamp".to_string())).is_err());
     }
 }

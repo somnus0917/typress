@@ -24,9 +24,9 @@ use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::config::Config;
-use crate::db::models::{NewPost, SiteSettings};
+use crate::db::models::{NavPage, NewPost, SiteSettings};
 use crate::db::queries;
-use crate::typst_engine::TypstEngine;
+use crate::typst_engine::{DocMeta, TypstEngine};
 use crate::uploader::UploaderConfig;
 
 pub const DEFAULT_GLOBAL_TEMPLATE: &str = include_str!("../templates/default_global.typ");
@@ -55,6 +55,7 @@ pub struct SiteChromeCache {
     pub settings: SiteSettings,
     pub custom_css: String,
     pub template_version: i64,
+    pub nav_pages: Vec<NavPage>,
 }
 
 #[derive(Clone)]
@@ -63,7 +64,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub engine: TypstEngine,
     pub upload_http_client: reqwest::Client,
-    pub admin_password_hash: Arc<String>,
+    pub admin_password_hash: Arc<RwLock<String>>,
     pub recompile_status: Arc<RwLock<RecompileStatus>>,
     pub site_cache: Arc<RwLock<Option<SiteChromeCache>>>,
     pub login_limiter: Arc<Mutex<auth::LoginRateLimiter>>,
@@ -110,6 +111,7 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<AppState> {
 
     let pool = db::init_pool(&config.db_path()).await?;
     let _ = queries::purge_expired_sessions(&pool).await;
+    let _ = queries::purge_expired_preview_tokens(&pool).await;
     let admin_password_hash = auth::resolve_admin_password_hash(&pool, config).await?;
 
     let engine = TypstEngine::new(
@@ -152,8 +154,30 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<AppState> {
 
     // Idempotent seed: welcome sample post if database has no posts yet
     if queries::count_posts(&pool).await? == 0 {
+        let settings = queries::get_site_settings(&pool)
+            .await
+            .unwrap_or(default_settings);
         let source_typ = sample_welcome_post_source();
-        let compiled = engine.compile_html(source_typ, &active_tpl.typst_code).await;
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let now_date = now_dt.format("%Y-%m-%d").to_string();
+        let welcome_slug = "welcome-to-typress".to_string();
+        let welcome_title = "Welcome to TyPress".to_string();
+        let welcome_summary = "A quick tour of TyPress: native Typst HTML + MathML on the web, cached PDF exports, callouts, code blocks, and responsive images."
+            .to_string();
+        let welcome_tags = vec!["welcome".to_string(), "typst".to_string()];
+        let meta = DocMeta {
+            title: welcome_title.clone(),
+            summary: welcome_summary.clone(),
+            author: settings.author_name.clone(),
+            published_at: now_date.clone(),
+            updated_at: now_date,
+            slug: welcome_slug.clone(),
+            tags: welcome_tags.clone(),
+        };
+        let compiled = engine
+            .compile_html_with_meta(source_typ, &active_tpl.typst_code, &meta)
+            .await;
         if !compiled.ok {
             tracing::warn!(
                 diagnostics = ?compiled.diagnostics,
@@ -161,26 +185,35 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<AppState> {
             );
         }
         let toc_json = serde_json::to_string(&compiled.toc).unwrap_or_else(|_| "[]".to_string());
+        let plain_text = typst_engine::html_post::extract_plain_text_from_html(&compiled.html);
         let content_hash = TypstEngine::compute_content_hash(source_typ, active_tpl.version);
-        let now = Utc::now().to_rfc3339();
 
         let welcome = NewPost {
-            slug: "welcome-to-typress".to_string(),
-            title: "Welcome to TyPress".to_string(),
-            summary: "A quick tour of TyPress: native Typst HTML + MathML on the web, cached PDF exports, callouts, code blocks, and responsive images."
-                .to_string(),
+            slug: welcome_slug,
+            title: welcome_title,
+            summary: welcome_summary,
             source_typ: source_typ.to_string(),
             rendered_html: compiled.html,
             toc_json,
             status: "published".to_string(),
+            kind: "post".to_string(),
+            pinned: false,
             allow_pdf: true,
+            allow_source: true,
+            plain_text,
             template_version: active_tpl.version,
             content_hash,
             published_at: Some(now),
-            tags: vec!["welcome".to_string(), "typst".to_string()],
+            tags: welcome_tags,
         };
         queries::create_post(&pool, &welcome).await?;
     }
+
+    let _ = queries::backfill_search_index(
+        &pool,
+        typst_engine::html_post::extract_plain_text_from_html,
+    )
+    .await;
 
     let asset_version = Arc::new(routes::static_assets::assets_fingerprint());
 
@@ -189,7 +222,7 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<AppState> {
         config: Arc::new(config.clone()),
         engine,
         upload_http_client,
-        admin_password_hash: Arc::new(admin_password_hash),
+        admin_password_hash: Arc::new(RwLock::new(admin_password_hash)),
         recompile_status: Arc::new(RwLock::new(RecompileStatus::default())),
         site_cache: Arc::new(RwLock::new(None)),
         login_limiter: Arc::new(Mutex::new(auth::LoginRateLimiter::new())),
