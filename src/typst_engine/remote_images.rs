@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use regex::Regex;
@@ -27,6 +28,9 @@ pub const IMG_CACHE_TARGET_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Maximum redirect hops allowed (each target is re-validated against SSRF rules).
 const MAX_REDIRECTS: usize = 3;
+
+/// Maximum number of concurrent remote image downloads per PDF compilation.
+const MAX_CONCURRENT_IMAGE_FETCHES: usize = 4;
 
 const KNOWN_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg"];
 
@@ -295,17 +299,39 @@ pub async fn fetch_remote_images(
         return FetchedRemoteImages::empty();
     }
 
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IMAGE_FETCHES));
+    let allowed_hosts = Arc::new(allowed_hosts.to_vec());
+    let cache_dir = Arc::new(img_cache_dir.to_path_buf());
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for url in urls {
+        let sem = Arc::clone(&semaphore);
+        let allowed = Arc::clone(&allowed_hosts);
+        let dir = Arc::clone(&cache_dir);
+        join_set.spawn(async move {
+            let _permit = match sem.acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => return (url, Err("image fetch semaphore closed".to_string())),
+            };
+            let res = fetch_or_load_cached(&url, &allowed, &dir).await;
+            (url, res)
+        });
+    }
+
     let mut manifest: HashMap<String, String> = HashMap::new();
     let mut files: HashMap<String, Bytes> = HashMap::new();
 
-    for url in urls {
-        match fetch_or_load_cached(&url, allowed_hosts, img_cache_dir).await {
-            Ok((vpath, bytes)) => {
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((url, Ok((vpath, bytes)))) => {
                 manifest.insert(url, vpath.clone());
                 files.insert(vpath, bytes);
             }
-            Err(reason) => {
+            Ok((url, Err(reason))) => {
                 tracing::warn!(url = %url, reason = %reason, "skipping remote image for PDF");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "remote image fetch task failed");
             }
         }
     }
@@ -368,51 +394,77 @@ fn validate_url_basic(raw_url: &str, allowed_hosts: &[String]) -> Result<Url, St
     Ok(url)
 }
 
-async fn resolve_and_validate_host(url: &Url) -> Result<(String, SocketAddr), String> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| "URL missing host".to_string())?
-        .to_string();
-    let port = url.port_or_known_default().unwrap_or(443);
-
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+async fn resolve_and_validate_addrs(host: &str) -> Result<Vec<SocketAddr>, std::io::Error> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0))
         .await
-        .map_err(|e| format!("DNS resolution failed for `{host}`: {e}"))?
+        .map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("DNS resolution failed for `{host}`: {e}"),
+            )
+        })?
         .collect();
 
     if addrs.is_empty() {
-        return Err(format!("DNS returned no addresses for `{host}`"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("DNS returned no addresses for `{host}`"),
+        ));
     }
 
     for addr in &addrs {
         if is_ip_blocked(addr.ip()) {
-            return Err(format!(
-                "DNS resolved `{host}` to blocked IP address {}",
-                addr.ip()
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "DNS resolved `{host}` to blocked IP address {}",
+                    addr.ip()
+                ),
             ));
         }
     }
 
-    Ok((host, addrs[0]))
+    Ok(addrs)
+}
+
+/// Custom DNS resolver for `reqwest` that validates every resolved IP against SSRF
+/// blocklists at connection time, preventing DNS rebinding while reusing a single
+/// `reqwest::Client` (and TLS root store) across all image fetches and redirect hops.
+struct SsrfSafeResolver;
+
+impl reqwest::dns::Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs = resolve_and_validate_addrs(&host)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn shared_ssrf_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
+            .dns_resolver(Arc::new(SsrfSafeResolver))
+            .user_agent("TyPress/0.1")
+            .build()
+            .expect("failed to build SSRF-safe HTTP client")
+    })
 }
 
 async fn fetch_with_ssrf_guard(
     mut current_url: Url,
     allowed_hosts: &[String],
 ) -> Result<(String, Vec<u8>), String> {
+    let client = shared_ssrf_client();
+
     for hop in 0..=MAX_REDIRECTS {
-        let (host, validated_addr) = resolve_and_validate_host(&current_url).await?;
-
-        // Build a pinned client that connects ONLY to the validated IP (prevents DNS rebinding)
-        // and disables automatic redirects so every redirect hop is re-validated.
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
-            .resolve(&host, validated_addr)
-            .user_agent("TyPress/0.1")
-            .build()
-            .map_err(|e| format!("failed to build HTTP client: {e}"))?;
-
         let mut resp = client
             .get(current_url.clone())
             .send()
@@ -593,12 +645,14 @@ fn touch_file_mtime(path: &Path) {
 }
 
 fn save_to_cache(dir: &Path, hash: &str, ext: &str, data: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let final_path = dir.join(format!("{hash}.{ext}"));
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_path = dir.join(format!("{hash}.{ext}.tmp.{nanos}"));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{hash}.{ext}.tmp.{nanos}.{seq}"));
     fs::write(&tmp_path, data)?;
     if let Err(err) = fs::rename(&tmp_path, &final_path) {
         let _ = fs::remove_file(&tmp_path);
@@ -837,5 +891,46 @@ mod tests {
             !poisoned.exists(),
             "poisoned non-image cache entry must be purged on read"
         );
+    }
+
+    #[tokio::test]
+    async fn test_ssrf_resolver_blocks_loopback_and_reuses_shared_client() {
+        let err_v4 = resolve_and_validate_addrs("127.0.0.1")
+            .await
+            .expect_err("loopback IPv4 must be rejected");
+        assert_eq!(err_v4.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let err_v6 = resolve_and_validate_addrs("::1")
+            .await
+            .expect_err("loopback IPv6 must be rejected");
+        assert_eq!(err_v6.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let c1 = shared_ssrf_client() as *const reqwest::Client;
+        let c2 = shared_ssrf_client() as *const reqwest::Client;
+        assert_eq!(c1, c2, "shared SSRF HTTP client must be initialized once and reused");
+    }
+
+    #[tokio::test]
+    async fn test_fetch_remote_images_concurrent_cache_and_graceful_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = vec!["img.saulchen.com".to_string()];
+
+        let mut src = String::new();
+        for i in 0..6 {
+            let url = format!("https://img.saulchen.com/file/{i}.png");
+            let hash = sha256_hex(&url);
+            let fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+            fs::write(dir.path().join(format!("{hash}.png")), fake_png).unwrap();
+            src.push_str(&format!("#pic(\"{url}\")\n"));
+        }
+        // Include a disallowed URL to verify graceful degradation alongside concurrent hits.
+        src.push_str("#pic(\"https://blocked.invalid/nope.png\")\n");
+
+        let fetched = fetch_remote_images(&src, &allowed, dir.path()).await;
+        assert_eq!(fetched.files.len(), 6);
+        let manifest: HashMap<String, String> =
+            serde_json::from_str(&fetched.manifest_json).expect("valid manifest json");
+        assert_eq!(manifest.len(), 6);
+        assert!(!manifest.contains_key("https://blocked.invalid/nope.png"));
     }
 }

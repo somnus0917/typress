@@ -4,8 +4,8 @@ pub mod world;
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
@@ -60,6 +60,7 @@ pub struct TypstEngine {
     img_cache_dir: PathBuf,
     packages_dir: PathBuf,
     http_client: reqwest::Client,
+    pdf_inflight: Arc<parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
 }
 
 impl TypstEngine {
@@ -103,6 +104,7 @@ impl TypstEngine {
             img_cache_dir,
             packages_dir,
             http_client,
+            pdf_inflight: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         })
     }
 
@@ -223,7 +225,21 @@ impl TypstEngine {
         }
     }
 
-    /// Return cached PDF bytes for `(slug, content_hash)` if present, otherwise compile,
+    fn acquire_pdf_inflight_lock(&self, cache_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.pdf_inflight.lock();
+        if map.len() > 64 {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        if let Some(existing) = map.get(cache_key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(cache_key.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
+    /// Return cached PDF bytes for `(slug, content_hash)` if present, otherwise compile
+    /// (coalescing concurrent cold-cache requests for the same key via singleflight),
     /// atomically write to `pdf_cache_dir/{slug}-{content_hash}.pdf`, and return the PDF bytes.
     pub async fn get_or_compile_cached_pdf(
         &self,
@@ -235,16 +251,19 @@ impl TypstEngine {
     ) -> anyhow::Result<Vec<u8>> {
         let safe_slug = sanitize_cache_token(slug);
         let safe_hash = sanitize_cache_token(content_hash);
-        let cache_path = self
-            .pdf_cache_dir
-            .join(format!("{safe_slug}-{safe_hash}.pdf"));
+        let cache_key = format!("{safe_slug}-{safe_hash}");
+        let cache_path = self.pdf_cache_dir.join(format!("{cache_key}.pdf"));
 
-        if cache_path.is_file() {
-            if let Ok(bytes) = tokio::fs::read(&cache_path).await {
-                if bytes.starts_with(b"%PDF-") {
-                    return Ok(bytes);
-                }
-            }
+        if let Some(bytes) = read_cached_pdf(&cache_path).await {
+            return Ok(bytes);
+        }
+
+        let key_lock = self.acquire_pdf_inflight_lock(&cache_key);
+        let _guard = key_lock.lock().await;
+
+        // Re-check disk cache after acquiring the per-key lock in case the leader just finished.
+        if let Some(bytes) = read_cached_pdf(&cache_path).await {
+            return Ok(bytes);
         }
 
         let out = self
@@ -271,7 +290,7 @@ impl TypstEngine {
             .unwrap_or(0);
         let tmp_path = self
             .pdf_cache_dir
-            .join(format!("{safe_slug}-{safe_hash}.pdf.tmp.{nanos}"));
+            .join(format!("{cache_key}.pdf.tmp.{nanos}"));
 
         if let Err(err) = tokio::fs::write(&tmp_path, &out.pdf).await {
             tracing::warn!(error = %err, "failed to write temp PDF cache file");
@@ -319,20 +338,51 @@ impl TypstEngine {
         }
     }
 
-    /// Trial-compile a candidate global template against a minimal probe post.
+    /// Trial-compile a candidate global template against a probe post in both HTML and PDF modes.
     ///
-    /// Returns `Ok(warnings)` if compilation succeeds, or `Err(diagnostics)` if any error occurs.
+    /// Returns `Ok(warnings)` if both targets succeed, or `Err(diagnostics)` if either target fails.
     pub async fn validate_template(
         &self,
         template_code: &str,
     ) -> Result<Vec<DiagnosticItem>, Vec<DiagnosticItem>> {
-        const PROBE_POST: &str = "= Template Check\n\nHello $E = m c^2$.\n";
-        let out = self.compile_html(PROBE_POST, template_code).await;
-        if out.ok {
-            Ok(out.diagnostics)
-        } else {
-            Err(out.diagnostics)
+        const PROBE_POST: &str = "#include \"/template.typ\"\n\n\
+            = Template Check\n\n\
+            Hello $E = m c^2$.\n\n\
+            #callout(kind: \"note\")[Check]\n\n\
+            #pic(\"https://blocked.invalid/check.png\", alt: \"Check\")\n";
+
+        let html_out = self.compile_html(PROBE_POST, template_code).await;
+        if !html_out.ok {
+            return Err(html_out.diagnostics);
         }
+
+        let pdf_out = self.compile_pdf(PROBE_POST, template_code, &[]).await;
+        if !pdf_out.ok {
+            let mut diags = pdf_out.diagnostics;
+            for w in html_out.diagnostics {
+                if !diags.contains(&w) {
+                    diags.push(w);
+                }
+            }
+            return Err(diags);
+        }
+
+        let mut warnings = html_out.diagnostics;
+        for w in pdf_out.diagnostics {
+            if !warnings.contains(&w) {
+                warnings.push(w);
+            }
+        }
+        Ok(warnings)
+    }
+}
+
+async fn read_cached_pdf(cache_path: &Path) -> Option<Vec<u8>> {
+    let bytes = tokio::fs::read(cache_path).await.ok()?;
+    if bytes.starts_with(b"%PDF-") {
+        Some(bytes)
+    } else {
+        None
     }
 }
 
@@ -738,8 +788,14 @@ Hello world with $a^2 + b^2 = c^2$.
     #[tokio::test]
     async fn test_validate_template_accepts_default_and_rejects_broken() {
         let engine = test_engine();
-        let ok = engine.validate_template(DEFAULT_TEMPLATE).await;
-        assert!(ok.is_ok(), "default template failed validation: {ok:?}");
+        let warnings = engine
+            .validate_template(DEFAULT_TEMPLATE)
+            .await
+            .expect("default template failed validation");
+        assert!(
+            warnings.iter().all(|d| d.severity == "warning"),
+            "expected only non-fatal warnings validating default template, got: {warnings:?}"
+        );
 
         let err = engine.validate_template("#let x = nope").await;
         assert!(err.is_err());
@@ -754,5 +810,104 @@ Hello world with $a^2 + b^2 = c^2$.
         let src = r#"#read("/etc/passwd")"#;
         let out = engine.compile_html(src, DEFAULT_TEMPLATE).await;
         assert!(!out.ok, "reading host filesystem must fail inside BlogWorld sandbox");
+    }
+
+    #[tokio::test]
+    async fn test_validate_template_rejects_paged_only_error() {
+        let engine = test_engine();
+
+        // 1. Paged-only error inside top-level `#show: doc => context if target() == "paged" { ... }`
+        let bad_paged_show_tpl = format!(
+            "{DEFAULT_TEMPLATE}\n#show: doc => context if target() == \"paged\" {{\n  let bad = unknown_paged_only_ident\n  doc\n}} else {{\n  doc\n}}\n"
+        );
+        let html_out = engine
+            .compile_html("= Check\n\nHello.\n", &bad_paged_show_tpl)
+            .await;
+        assert!(
+            html_out.ok,
+            "HTML mode should pass when error is isolated to paged target: {:?}",
+            html_out.diagnostics
+        );
+        let diags = engine
+            .validate_template(&bad_paged_show_tpl)
+            .await
+            .expect_err("validate_template must reject top-level paged-only errors");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.severity == "error" && d.file == "template.typ"),
+            "expected template.typ error diagnostic, got: {diags:?}"
+        );
+
+        // 2. Paged-only error inside a dual-target macro invoked by PROBE_POST (`#callout`)
+        let bad_paged_macro_tpl = format!(
+            "{DEFAULT_TEMPLATE}\n#let callout(kind: \"note\", title: none, body) = context {{\n  if target() == \"html\" {{\n    html.elem(\"aside\", body)\n  }} else {{\n    let bad = unknown_macro_paged_ident\n    body\n  }}\n}}\n"
+        );
+        let html_macro_out = engine
+            .compile_html("#callout(kind: \"note\")[Check]\n", &bad_paged_macro_tpl)
+            .await;
+        assert!(
+            html_macro_out.ok,
+            "HTML mode should pass for macro paged-only error: {:?}",
+            html_macro_out.diagnostics
+        );
+        let macro_diags = engine
+            .validate_template(&bad_paged_macro_tpl)
+            .await
+            .expect_err("validate_template must reject macro paged-only errors");
+        assert!(
+            macro_diags
+                .iter()
+                .any(|d| d.severity == "error" && d.file == "template.typ"),
+            "expected template.typ error diagnostic from macro, got: {macro_diags:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_get_or_compile_cached_pdf_singleflight() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TypstEngine::new(
+            dir.path().join("pdf"),
+            dir.path().join("img"),
+            dir.path().join("pkg"),
+            2,
+        )
+        .expect("init TypstEngine");
+
+        let src = "= Concurrent PDF\n\nSingleflight test with $E = m c^2$.\n";
+        let hash = TypstEngine::compute_content_hash(src, 1);
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for _ in 0..6 {
+            let eng = engine.clone();
+            let h = hash.clone();
+            join_set.spawn(async move {
+                eng.get_or_compile_cached_pdf("singleflight-post", &h, src, DEFAULT_TEMPLATE, &[])
+                    .await
+            });
+        }
+
+        let mut results = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            let pdf = res
+                .expect("task should not panic")
+                .expect("PDF compilation should succeed");
+            assert!(pdf.starts_with(b"%PDF-"), "expected valid %PDF- header");
+            results.push(pdf);
+        }
+
+        assert_eq!(results.len(), 6);
+        for pdf in &results[1..] {
+            assert_eq!(
+                pdf, &results[0],
+                "all concurrent callers must receive identical cached PDF bytes"
+            );
+        }
+
+        let cached_file = dir
+            .path()
+            .join("pdf")
+            .join(format!("singleflight-post-{hash}.pdf"));
+        assert!(cached_file.is_file(), "cached PDF file should exist on disk");
     }
 }
