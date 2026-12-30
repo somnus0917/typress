@@ -3,6 +3,8 @@
 const CSRF_HEADER = { 'X-Requested-With': 'typress' };
 const MASKED_SECRET = '••••••••';
 
+const PREVIEW_CUSTOM_CSS_ID = 'typress-preview-custom-css';
+
 const state = {
   user: null,
   route: 'posts',
@@ -12,6 +14,7 @@ const state = {
   previewTimer: null,
   recompileTimer: null,
   dirty: false,
+  lastHash: window.location.hash || '#/posts',
   keydownCleanup: null,
 };
 
@@ -33,7 +36,14 @@ function esc(value) {
 
 function toast(message, kind = 'info', duration = 3200) {
   const el = document.createElement('div');
-  el.className = `toast${kind === 'error' ? ' is-error' : kind === 'success' ? ' is-success' : ''}`;
+  const kindClass = kind === 'error'
+    ? ' is-error'
+    : kind === 'success'
+      ? ' is-success'
+      : kind === 'warning'
+        ? ' is-warning'
+        : '';
+  el.className = `toast${kindClass}`;
   el.textContent = message;
   toastEl.appendChild(el);
   window.setTimeout(() => {
@@ -45,7 +55,7 @@ function slugify(input) {
   return String(input || '')
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
+    .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 80);
 }
@@ -65,6 +75,22 @@ function toggleTheme() {
   try {
     localStorage.setItem('typress-theme', next);
   } catch {}
+}
+
+function updatePreviewCustomCss(css) {
+  let styleEl = document.getElementById(PREVIEW_CUSTOM_CSS_ID);
+  if (!styleEl) {
+    styleEl = document.createElement('style');
+    styleEl.id = PREVIEW_CUSTOM_CSS_ID;
+    document.head.appendChild(styleEl);
+  }
+  if (styleEl.textContent !== css) {
+    styleEl.textContent = css;
+  }
+}
+
+function removePreviewCustomCss() {
+  document.getElementById(PREVIEW_CUSTOM_CSS_ID)?.remove();
 }
 
 async function apiFetch(url, options = {}) {
@@ -138,6 +164,7 @@ function cleanupActiveView() {
   }
   state.editorInstance = null;
   state.dirty = false;
+  removePreviewCustomCss();
 }
 
 // ---------------------------------------------------------------------------
@@ -188,8 +215,10 @@ function withTimeout(promise, ms) {
 }
 
 let cmModulesPromise = null;
+let cmLoadFailed = false;
 
 async function tryLoadCodeMirror() {
+  if (cmLoadFailed) return null;
   if (cmModulesPromise) return cmModulesPromise;
   cmModulesPromise = (async () => {
     const loader = Promise.all([
@@ -203,6 +232,7 @@ async function tryLoadCodeMirror() {
   try {
     return await cmModulesPromise;
   } catch {
+    cmLoadFailed = true;
     cmModulesPromise = null;
     return null;
   }
@@ -266,6 +296,10 @@ function createTextareaEditor(host, { value, placeholder, onChange, onSave }) {
   host.innerHTML = '';
   host.appendChild(ta);
 
+  let composing = false;
+  ta.addEventListener('compositionstart', () => { composing = true; });
+  ta.addEventListener('compositionend', () => { composing = false; });
+
   ta.addEventListener('input', () => {
     onChange?.(ta.value);
   });
@@ -301,6 +335,14 @@ function createTextareaEditor(host, { value, placeholder, onChange, onSave }) {
     kind: 'textarea',
     getValue: () => ta.value,
     setValue: (v) => { ta.value = v || ''; },
+    getSelection: () => ({
+      start: ta.selectionStart ?? 0,
+      end: ta.selectionEnd ?? 0,
+    }),
+    isFocused: () => document.activeElement === ta,
+    getScrollTop: () => ta.scrollTop,
+    isComposing: () => composing,
+    onCompositionEnd: (cb) => ta.addEventListener('compositionend', cb, { once: true }),
     insertAtCursor: (text) => {
       const start = ta.selectionStart ?? ta.value.length;
       const end = ta.selectionEnd ?? ta.value.length;
@@ -314,15 +356,19 @@ function createTextareaEditor(host, { value, placeholder, onChange, onSave }) {
   };
 }
 
-async function createCodeEditor(host, { value, placeholder, onChange, onSave, enableUpload, onUploadStatus }) {
-  // Render fallback textarea immediately so the editor is usable with zero delay
+function createCodeEditor(host, { value, placeholder, onChange, onSave, enableUpload, onUploadStatus, onEngineReady }) {
+  // Render fallback textarea immediately and return synchronously so initial preview never blocks on CDN
+  let destroyed = false;
   let active = createTextareaEditor(host, { value, placeholder, onChange, onSave });
 
   const proxy = {
     getValue: () => active.getValue(),
     setValue: (v) => active.setValue(v),
     insertAtCursor: (text) => active.insertAtCursor(text),
-    destroy: () => active.destroy(),
+    destroy: () => {
+      destroyed = true;
+      active.destroy();
+    },
     get kind() { return active.kind; },
   };
 
@@ -333,69 +379,104 @@ async function createCodeEditor(host, { value, placeholder, onChange, onSave, en
   proxy.uploadFiles = (files) => handleUploadFiles?.(files);
 
   // Attempt dynamic ESM import of CodeMirror 6 in background
-  const cm = await tryLoadCodeMirror();
-  if (cm && host.isConnected) {
-    const currentValue = active.getValue();
-    active.destroy();
-    const { cmState, cmView, cmCommands } = cm;
-    const extensions = [
-      cmView.lineNumbers(),
-      cmView.highlightActiveLine(),
-      cmView.EditorView.lineWrapping,
-      cmCommands.history(),
-      cmView.keymap.of([
-        {
-          key: 'Mod-s',
-          run: () => {
-            onSave?.();
-            return true;
-          },
-        },
-        cmCommands.indentWithTab,
-        ...cmCommands.defaultKeymap,
-        ...cmCommands.historyKeymap,
-      ]),
-      cmView.EditorView.updateListener.of((update) => {
-        if (update.docChanged) {
-          onChange?.(update.state.doc.toString());
+  tryLoadCodeMirror().then((cm) => {
+    if (!cm || destroyed || !host.isConnected) return;
+
+    const upgradeToCm = () => {
+      if (destroyed || !host.isConnected) return;
+      try {
+        const currentValue = active.getValue();
+        const wasFocused = typeof active.isFocused === 'function' ? active.isFocused() : false;
+        const sel = typeof active.getSelection === 'function'
+          ? active.getSelection()
+          : { start: 0, end: 0 };
+        const scrollTop = typeof active.getScrollTop === 'function' ? active.getScrollTop() : 0;
+
+        const clamp = (n) => Math.max(0, Math.min(n, currentValue.length));
+        const anchor = clamp(sel.start);
+        const head = clamp(sel.end);
+
+        const { cmState, cmView, cmCommands } = cm;
+        const extensions = [
+          cmView.lineNumbers(),
+          cmView.highlightActiveLine(),
+          cmView.EditorView.lineWrapping,
+          cmCommands.history(),
+          cmView.keymap.of([
+            {
+              key: 'Mod-s',
+              run: () => {
+                onSave?.();
+                return true;
+              },
+            },
+            cmCommands.indentWithTab,
+            ...cmCommands.defaultKeymap,
+            ...cmCommands.historyKeymap,
+          ]),
+          cmView.EditorView.updateListener.of((update) => {
+            if (update.docChanged) {
+              onChange?.(update.state.doc.toString());
+            }
+          }),
+          cmView.EditorView.theme({
+            '&': { height: '100%', backgroundColor: 'transparent' },
+            '.cm-gutters': {
+              backgroundColor: 'var(--admin-surface-alt)',
+              borderRight: '1px solid var(--admin-border)',
+              color: 'var(--admin-text-muted)',
+            },
+            '.cm-content': { padding: '12px 0' },
+          }),
+        ];
+
+        const docState = cmState.EditorState.create({
+          doc: currentValue,
+          selection: { anchor, head },
+          extensions,
+        });
+
+        active.destroy();
+        const view = new cmView.EditorView({ state: docState, parent: host });
+
+        if (scrollTop > 0 && view.scrollDOM) {
+          view.scrollDOM.scrollTop = scrollTop;
         }
-      }),
-      cmView.EditorView.theme({
-        '&': { height: '100%', backgroundColor: 'transparent' },
-        '.cm-gutters': {
-          backgroundColor: 'var(--admin-surface-alt)',
-          borderRight: '1px solid var(--admin-border)',
-          color: 'var(--admin-text-muted)',
-        },
-        '.cm-content': { padding: '12px 0' },
-      }),
-    ];
+        if (wasFocused) {
+          view.focus();
+        }
 
-    const docState = cmState.EditorState.create({
-      doc: currentValue,
-      extensions,
-    });
-    const view = new cmView.EditorView({ state: docState, parent: host });
+        active = {
+          kind: 'codemirror6',
+          getValue: () => view.state.doc.toString(),
+          setValue: (v) => {
+            view.dispatch({
+              changes: { from: 0, to: view.state.doc.length, insert: v || '' },
+            });
+          },
+          insertAtCursor: (text) => {
+            const range = view.state.selection.main;
+            view.dispatch({
+              changes: { from: range.from, to: range.to, insert: text },
+              selection: { anchor: range.from + text.length },
+            });
+            view.focus();
+          },
+          destroy: () => view.destroy(),
+        };
 
-    active = {
-      kind: 'codemirror6',
-      getValue: () => view.state.doc.toString(),
-      setValue: (v) => {
-        view.dispatch({
-          changes: { from: 0, to: view.state.doc.length, insert: v || '' },
-        });
-      },
-      insertAtCursor: (text) => {
-        const range = view.state.selection.main;
-        view.dispatch({
-          changes: { from: range.from, to: range.to, insert: text },
-          selection: { anchor: range.from + text.length },
-        });
-        view.focus();
-      },
-      destroy: () => view.destroy(),
+        onEngineReady?.('codemirror6');
+      } catch {
+        cmLoadFailed = true;
+      }
     };
-  }
+
+    if (typeof active.isComposing === 'function' && active.isComposing()) {
+      active.onCompositionEnd?.(upgradeToCm);
+    } else {
+      upgradeToCm();
+    }
+  });
 
   return proxy;
 }
@@ -406,6 +487,11 @@ async function createCodeEditor(host, { value, placeholder, onChange, onSave, en
 
 function navigate(hash) {
   if (window.location.hash === hash) {
+    if (state.dirty && !window.confirm('当前有未保存的更改，确定要离开吗？')) {
+      return;
+    }
+    state.dirty = false;
+    state.lastHash = hash;
     handleRoute();
   } else {
     window.location.hash = hash;
@@ -445,6 +531,9 @@ function renderShell(activeKey, bodyHtml, { fullscreen = false } = {}) {
 
   document.getElementById('btn-admin-theme')?.addEventListener('click', toggleTheme);
   document.getElementById('btn-logout')?.addEventListener('click', async () => {
+    if (state.dirty && !window.confirm('当前有未保存的更改，确定要离开吗？')) {
+      return;
+    }
     try {
       await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {}
@@ -459,7 +548,7 @@ function renderShell(activeKey, bodyHtml, { fullscreen = false } = {}) {
 // Login View
 // ---------------------------------------------------------------------------
 
-function renderLogin(errorMsg = '') {
+function renderLogin(errorMsg = '', initialUsername = '') {
   cleanupActiveView();
   appEl.innerHTML = `
     <div class="login-shell">
@@ -473,11 +562,11 @@ function renderLogin(errorMsg = '') {
           ${errorMsg ? `<div class="login-error">${esc(errorMsg)}</div>` : ''}
           <div class="field">
             <label for="login-username">用户名</label>
-            <input class="input" id="login-username" name="username" type="text" autocomplete="username" value="admin" required>
+            <input class="input" id="login-username" name="username" type="text" autocomplete="username" placeholder="admin" value="${esc(initialUsername)}" required>
           </div>
           <div class="field">
             <label for="login-password">密码</label>
-            <input class="input" id="login-password" name="password" type="password" autocomplete="current-password" required autofocus>
+            <input class="input" id="login-password" name="password" type="password" autocomplete="current-password" required>
           </div>
           <button class="btn btn-primary" type="submit" id="login-submit">登录</button>
           <a class="btn btn-ghost btn-sm" href="/">← 返回博客首页</a>
@@ -486,14 +575,22 @@ function renderLogin(errorMsg = '') {
     </div>
   `;
 
+  const usernameInput = document.getElementById('login-username');
+  const passwordInput = document.getElementById('login-password');
+  if (usernameInput && !usernameInput.value.trim()) {
+    usernameInput.focus();
+  } else if (passwordInput) {
+    passwordInput.focus();
+  }
+
   const form = document.getElementById('login-form');
   const submitBtn = document.getElementById('login-submit');
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     submitBtn.disabled = true;
     submitBtn.textContent = '登录中…';
-    const username = document.getElementById('login-username').value.trim();
-    const password = document.getElementById('login-password').value;
+    const username = usernameInput.value.trim();
+    const password = passwordInput.value;
     try {
       const data = await apiFetch('/api/auth/login', {
         method: 'POST',
@@ -504,10 +601,11 @@ function renderLogin(errorMsg = '') {
       if (!window.location.hash || window.location.hash === '#/login') {
         navigate('#/posts');
       } else {
+        state.lastHash = window.location.hash || '#/posts';
         handleRoute();
       }
     } catch (err) {
-      renderLogin(err.message || '用户名或密码错误');
+      renderLogin(err.message || '用户名或密码错误', username);
     }
   });
 }
@@ -703,7 +801,7 @@ async function renderEditorView(postId = null) {
     <div class="editor-topbar">
       <div class="editor-topbar-left">
         <a class="btn btn-sm btn-ghost" href="#/posts">← 返回列表</a>
-        <strong>${postId ? '编辑文章' : '新建文章'}</strong>
+        <strong id="editor-heading">${postId ? '编辑文章' : '新建文章'}</strong>
         <span class="editor-save-state" id="save-state"></span>
       </div>
       <div class="editor-topbar-right">
@@ -712,8 +810,8 @@ async function renderEditorView(postId = null) {
           允许导出 PDF
         </label>
         <button type="button" class="btn btn-sm" id="btn-preview-pdf">预览 PDF</button>
-        ${postId && post.status === 'published'
-          ? `<a class="btn btn-sm" href="/posts/${encodeURIComponent(post.slug)}" target="_blank" rel="noopener">查看前台 ↗</a>`
+        ${postId && post.status === 'published' && post.slug
+          ? `<a class="btn btn-sm" id="btn-view-public" href="/posts/${encodeURIComponent(post.slug)}" target="_blank" rel="noopener">查看前台 ↗</a>`
           : ''}
         <button type="button" class="btn btn-primary btn-sm" id="btn-save-post">保存 (Ctrl+S)</button>
       </div>
@@ -775,6 +873,9 @@ async function renderEditorView(postId = null) {
     </div>
   `, { fullscreen: true });
 
+  const editorHeadingEl = view.querySelector('#editor-heading');
+  const topbarRightEl = view.querySelector('.editor-topbar-right');
+  const saveBtnEl = view.querySelector('#btn-save-post');
   const saveStateEl = view.querySelector('#save-state');
   const titleEl = view.querySelector('#post-title');
   const slugEl = view.querySelector('#post-slug');
@@ -789,12 +890,36 @@ async function renderEditorView(postId = null) {
   const engineLabelEl = view.querySelector('#editor-engine-label');
   const sourceHost = view.querySelector('#source-editor-host');
 
+  function syncPublicViewLink(slug, status) {
+    let link = view.querySelector('#btn-view-public');
+    const shouldShow = Boolean(state.editingPostId && slug && status === 'published');
+    if (shouldShow) {
+      const href = `/posts/${encodeURIComponent(slug)}`;
+      if (!link) {
+        link = document.createElement('a');
+        link.id = 'btn-view-public';
+        link.className = 'btn btn-sm';
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.textContent = '查看前台 ↗';
+        topbarRightEl.insertBefore(link, saveBtnEl);
+      }
+      link.href = href;
+      link.hidden = false;
+    } else if (link) {
+      link.remove();
+    }
+  }
+
   let slugTouched = Boolean(postId || post.slug);
   slugEl.addEventListener('input', () => { slugTouched = true; markDirty(); });
   titleEl.addEventListener('input', () => {
     if (!slugTouched) slugEl.value = slugify(titleEl.value);
     markDirty();
     schedulePreview();
+  });
+  [tagsEl, summaryEl].forEach((el) => {
+    el.addEventListener('input', markDirty);
   });
   [tagsEl, statusEl, summaryEl, allowPdfEl].forEach((el) => {
     el.addEventListener('change', markDirty);
@@ -845,14 +970,17 @@ async function renderEditorView(postId = null) {
           template_code: null,
         },
       });
-      if (seq !== previewSeq) return;
+      if (seq !== previewSeq || !previewOutEl.isConnected) return;
+      if (typeof data.custom_css === 'string') {
+        updatePreviewCustomCss(data.custom_css);
+      }
       if (typeof data.html === 'string') {
         previewOutEl.innerHTML = data.html;
       }
       renderDiagnostics(data.diagnostics || [], data.ok !== false);
       previewStatusEl.textContent = data.ok === false ? '有编译错误' : '已更新';
     } catch (err) {
-      if (seq !== previewSeq) return;
+      if (seq !== previewSeq || !previewOutEl.isConnected) return;
       previewStatusEl.textContent = '预览失败';
       renderDiagnostics([{ severity: 'error', file: 'post.typ', line: 1, column: 1, message: err.message, hints: [] }], false);
     }
@@ -886,8 +1014,7 @@ async function renderEditorView(postId = null) {
       tags,
     };
 
-    const saveBtn = view.querySelector('#btn-save-post');
-    saveBtn.disabled = true;
+    saveBtnEl.disabled = true;
     saveStateEl.textContent = '保存中…';
     try {
       let saved;
@@ -902,15 +1029,37 @@ async function renderEditorView(postId = null) {
           json: payload,
         });
       }
-      state.dirty = false;
-      saveStateEl.textContent = `已保存于 ${new Date().toLocaleTimeString()}`;
-      toast('文章已保存', 'success');
-      if (saved && saved.diagnostics) {
-        renderDiagnostics(saved.diagnostics, true);
-      }
       if (!state.editingPostId && saved && saved.id) {
         state.editingPostId = saved.id;
-        window.history.replaceState(null, '', `#/posts/${saved.id}`);
+        const nextHash = `#/posts/${encodeURIComponent(saved.id)}`;
+        window.history.replaceState(null, '', nextHash);
+        state.lastHash = nextHash;
+      }
+      if (editorHeadingEl && state.editingPostId) {
+        editorHeadingEl.textContent = '编辑文章';
+      }
+      const resolvedSlug = (saved && typeof saved.slug === 'string' && saved.slug)
+        ? saved.slug
+        : (saved?.post?.slug || slug);
+      if (resolvedSlug) {
+        slugEl.value = resolvedSlug;
+        slugTouched = true;
+      }
+      syncPublicViewLink(resolvedSlug, statusEl.value);
+
+      const diagnostics = Array.isArray(saved?.diagnostics) ? saved.diagnostics : [];
+      const compiledOk = saved?.compiled_ok !== false && !diagnostics.some((d) => d.severity === 'error');
+      state.dirty = false;
+      saveStateEl.textContent = compiledOk
+        ? `已保存于 ${new Date().toLocaleTimeString()}`
+        : `已保存（存在编译错误）· ${new Date().toLocaleTimeString()}`;
+      if (compiledOk) {
+        toast('文章已保存', 'success');
+      } else {
+        toast('草稿已保存（存在编译错误）', 'warning', 4500);
+      }
+      if (saved && (Array.isArray(saved.diagnostics) || saved.compiled_ok === false)) {
+        renderDiagnostics(diagnostics, compiledOk);
       }
     } catch (err) {
       saveStateEl.textContent = '保存失败';
@@ -919,7 +1068,7 @@ async function renderEditorView(postId = null) {
         renderDiagnostics(err.data.diagnostics, false);
       }
     } finally {
-      saveBtn.disabled = false;
+      saveBtnEl.disabled = false;
     }
   }
 
@@ -948,7 +1097,7 @@ async function renderEditorView(postId = null) {
     }
   }
 
-  view.querySelector('#btn-save-post').addEventListener('click', savePost);
+  saveBtnEl.addEventListener('click', savePost);
   view.querySelector('#btn-preview-pdf').addEventListener('click', previewPdf);
 
   const fileInput = view.querySelector('#image-file-input');
@@ -970,8 +1119,8 @@ async function renderEditorView(postId = null) {
   window.addEventListener('keydown', onGlobalKey);
   state.keydownCleanup = () => window.removeEventListener('keydown', onGlobalKey);
 
-  // Initialize editor (textarea immediately, upgrades to CM6 if reachable)
-  state.editorInstance = await createCodeEditor(sourceHost, {
+  // Initialize editor synchronously (textarea immediately, upgrades to CM6 in background)
+  state.editorInstance = createCodeEditor(sourceHost, {
     value: post.source_typ,
     placeholder: '在此输入 Typst 正文…支持直接粘贴截图或拖拽图片上传',
     onChange: () => {
@@ -981,10 +1130,15 @@ async function renderEditorView(postId = null) {
     onSave: savePost,
     enableUpload: true,
     onUploadStatus: (msg) => { uploadStatusEl.textContent = msg; },
+    onEngineReady: (kind) => {
+      if (engineLabelEl.isConnected) {
+        engineLabelEl.textContent = kind === 'codemirror6' ? 'CodeMirror 6' : '增强编辑器';
+      }
+    },
   });
   engineLabelEl.textContent = state.editorInstance.kind === 'codemirror6' ? 'CodeMirror 6' : '增强编辑器';
 
-  // Initial live preview
+  // Initial live preview (fires immediately without waiting for CM6 CDN)
   await runPreview();
 }
 
@@ -1167,6 +1321,7 @@ async function renderTemplateView() {
           try {
             const res = await apiFetch(`/api/admin/template/rollback/${encodeURIComponent(ver)}`, {
               method: 'POST',
+              json: { recompile_all: recompileEl.checked },
             });
             toast(`已回滚并生成新版本 v${res.version ?? ''}`, 'success');
             if (res.recompile_started) pollRecompileStatus();
@@ -1368,6 +1523,9 @@ async function renderSettingsView() {
       try {
         const raw = bodyEl.querySelector('#u-custom-headers').value.trim();
         customHeaders = raw ? JSON.parse(raw) : {};
+        if (!customHeaders || typeof customHeaders !== 'object' || Array.isArray(customHeaders)) {
+          throw new Error('not object');
+        }
       } catch {
         throw new Error('自定义请求头必须是合法的 JSON 对象');
       }
@@ -1382,9 +1540,9 @@ async function renderSettingsView() {
           base_url: bodyEl.querySelector('#u-base-url').value.trim(),
           upload_path: bodyEl.querySelector('#u-upload-path').value.trim(),
           upload_folder: bodyEl.querySelector('#u-upload-folder').value.trim(),
-          upload_channel: bodyEl.querySelector('#u-upload-channel').value.trim() || null,
-          auth_code: bodyEl.querySelector('#u-auth-code').value.trim() || null,
-          api_token: bodyEl.querySelector('#u-api-token').value.trim() || null,
+          upload_channel: bodyEl.querySelector('#u-upload-channel').value.trim(),
+          auth_code: bodyEl.querySelector('#u-auth-code').value.trim(),
+          api_token: bodyEl.querySelector('#u-api-token').value.trim(),
           custom_endpoint: bodyEl.querySelector('#u-custom-endpoint').value.trim(),
           custom_file_field: bodyEl.querySelector('#u-custom-field').value.trim() || 'file',
           custom_response_path: bodyEl.querySelector('#u-custom-path').value.trim(),
@@ -1393,7 +1551,7 @@ async function renderSettingsView() {
           r2_account_id: bodyEl.querySelector('#u-r2-account').value.trim(),
           r2_bucket: bodyEl.querySelector('#u-r2-bucket').value.trim(),
           r2_access_key_id: bodyEl.querySelector('#u-r2-access-key').value.trim(),
-          r2_secret_access_key: bodyEl.querySelector('#u-r2-secret-key').value.trim() || null,
+          r2_secret_access_key: bodyEl.querySelector('#u-r2-secret-key').value.trim(),
           r2_public_base_url: bodyEl.querySelector('#u-r2-public-url').value.trim(),
           r2_prefix: bodyEl.querySelector('#u-r2-prefix').value.trim(),
         },
@@ -1407,8 +1565,10 @@ async function renderSettingsView() {
       btn.textContent = '检测中…';
       resEl.innerHTML = '';
       try {
+        const { uploader_config } = collectSettingsPayload();
         const res = await apiFetch('/api/admin/settings/test-uploader', {
           method: 'POST',
+          json: { uploader_config },
         });
         resEl.innerHTML = `<div class="test-result ${res.ok ? 'is-ok' : 'is-fail'}">${esc(res.message || (res.ok ? '连通性正常' : '连接失败'))}${res.status ? ` (HTTP ${esc(res.status)})` : ''}</div>`;
       } catch (err) {
@@ -1453,6 +1613,7 @@ async function handleRoute() {
     return;
   }
   const hash = window.location.hash || '#/posts';
+  state.lastHash = hash;
   if (hash === '#/posts/new') {
     await renderEditorView(null);
     return;
@@ -1474,7 +1635,24 @@ async function handleRoute() {
 }
 
 async function bootstrap() {
+  window.addEventListener('beforeunload', (e) => {
+    if (!state.dirty) return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
+
   window.addEventListener('hashchange', () => {
+    const nextHash = window.location.hash || '#/posts';
+    if (nextHash === state.lastHash) return;
+    if (state.dirty) {
+      const leave = window.confirm('当前有未保存的更改，确定要离开吗？');
+      if (!leave) {
+        window.history.replaceState(null, '', state.lastHash);
+        return;
+      }
+      state.dirty = false;
+    }
+    state.lastHash = nextHash;
     handleRoute();
   });
   try {

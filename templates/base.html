@@ -3,11 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{ page_title }} · {{ site_title }}</title>
-  <meta name="description" content="{{ site_subtitle }}">
+  <title>{% if page_title.is_empty() %}{{ site_title }}{% else %}{{ page_title }} · {{ site_title }}{% endif %}</title>
+  <meta name="description" content="{{ meta_description }}">
   <meta name="author" content="{{ author_name }}">
+  {% if !canonical_url.is_empty() %}
+  <link rel="canonical" href="{{ canonical_url }}">
+  {% endif %}
+  <meta property="og:title" content="{% if page_title.is_empty() %}{{ site_title }}{% else %}{{ page_title }}{% endif %}">
+  <meta property="og:description" content="{{ meta_description }}">
+  <meta property="og:type" content="{{ og_type }}">
+  {% if !canonical_url.is_empty() %}
+  <meta property="og:url" content="{{ canonical_url }}">
+  {% endif %}
+  <meta property="og:site_name" content="{{ site_title }}">
   <link rel="alternate" type="application/rss+xml" title="{{ site_title }} RSS" href="/rss.xml">
-  <link rel="stylesheet" href="/static/css/blog.css">
+  <link rel="stylesheet" href="/static/css/blog.css?v={{ asset_version }}">
   <style id="typress-custom-css">{{ custom_css|safe }}</style>
   <script>
     (function () {

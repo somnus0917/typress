@@ -4,8 +4,8 @@ use chrono::Utc;
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 
 use super::models::{
-    NewPost, Post, PostFilter, PostWithTags, Session, SiteSettings, Tag, TagWithCount, Template,
-    TemplateSummary, UpdatePost,
+    AdjacentPost, ArchivePostRow, NewPost, Post, PostFilter, PostListItem, PostListItemWithTags,
+    PostWithTags, Session, SiteSettings, Tag, TagWithCount, Template, TemplateSummary, UpdatePost,
 };
 
 pub fn now_rfc3339() -> String {
@@ -32,9 +32,12 @@ pub fn slugify_tag(name: &str) -> String {
     }
 }
 
-async fn attach_tags_batch(pool: &SqlitePool, posts: Vec<Post>) -> anyhow::Result<Vec<PostWithTags>> {
-    if posts.is_empty() {
-        return Ok(Vec::new());
+async fn fetch_tags_map(
+    pool: &SqlitePool,
+    post_ids: &[i64],
+) -> anyhow::Result<HashMap<i64, Vec<Tag>>> {
+    if post_ids.is_empty() {
+        return Ok(HashMap::new());
     }
 
     let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
@@ -44,8 +47,8 @@ async fn attach_tags_batch(pool: &SqlitePool, posts: Vec<Post>) -> anyhow::Resul
          WHERE pt.post_id IN (",
     );
     let mut separated = qb.separated(", ");
-    for p in &posts {
-        separated.push_bind(p.id);
+    for post_id in post_ids {
+        separated.push_bind(*post_id);
     }
     separated.push_unseparated(") ORDER BY t.name COLLATE NOCASE ASC");
 
@@ -60,6 +63,16 @@ async fn attach_tags_batch(pool: &SqlitePool, posts: Vec<Post>) -> anyhow::Resul
         };
         map.entry(post_id).or_default().push(tag);
     }
+    Ok(map)
+}
+
+async fn attach_tags_batch(pool: &SqlitePool, posts: Vec<Post>) -> anyhow::Result<Vec<PostWithTags>> {
+    if posts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let post_ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
+    let mut map = fetch_tags_map(pool, &post_ids).await?;
 
     Ok(posts
         .into_iter()
@@ -68,6 +81,42 @@ async fn attach_tags_batch(pool: &SqlitePool, posts: Vec<Post>) -> anyhow::Resul
             PostWithTags { post, tags }
         })
         .collect())
+}
+
+async fn attach_tags_batch_for_list(
+    pool: &SqlitePool,
+    posts: Vec<PostListItem>,
+) -> anyhow::Result<Vec<PostListItemWithTags>> {
+    if posts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let post_ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
+    let mut map = fetch_tags_map(pool, &post_ids).await?;
+
+    Ok(posts
+        .into_iter()
+        .map(|post| {
+            let tags = map.remove(&post.id).unwrap_or_default();
+            PostListItemWithTags { post, tags }
+        })
+        .collect())
+}
+
+fn escape_like_pattern(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len() + 2);
+    escaped.push('%');
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('%');
+    escaped
 }
 
 fn push_post_filters(qb: &mut QueryBuilder<'_, Sqlite>, filter: &PostFilter) {
@@ -99,15 +148,15 @@ fn push_post_filters(qb: &mut QueryBuilder<'_, Sqlite>, filter: &PostFilter) {
     }
 
     if let Some(q) = filter.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let pattern = format!("%{q}%");
+        let pattern = escape_like_pattern(q);
         add_cond(qb);
         qb.push("(p.title LIKE ")
             .push_bind(pattern.clone())
-            .push(" OR p.summary LIKE ")
+            .push(" ESCAPE '\\' OR p.summary LIKE ")
             .push_bind(pattern.clone())
-            .push(" OR p.slug LIKE ")
+            .push(" ESCAPE '\\' OR p.slug LIKE ")
             .push_bind(pattern)
-            .push(")");
+            .push(" ESCAPE '\\')");
     }
 }
 
@@ -117,12 +166,15 @@ pub async fn list_posts(
 ) -> anyhow::Result<(Vec<PostWithTags>, i64)> {
     let page = filter.page.max(1);
     let per_page = filter.per_page.clamp(1, 100);
-    let offset = (page - 1) * per_page;
 
     let mut count_qb: QueryBuilder<'_, Sqlite> =
         QueryBuilder::new("SELECT COUNT(*) as cnt FROM posts p");
     push_post_filters(&mut count_qb, filter);
     let total: i64 = count_qb.build().fetch_one(pool).await?.try_get("cnt")?;
+
+    let total_pages = (total.saturating_add(per_page - 1) / per_page).max(1);
+    let effective_page = page.clamp(1, total_pages);
+    let offset = (effective_page - 1) * per_page;
 
     let mut data_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
         "SELECT p.id, p.slug, p.title, p.summary, p.source_typ, p.rendered_html, \
@@ -142,6 +194,42 @@ pub async fn list_posts(
     Ok((items, total))
 }
 
+pub async fn list_post_summaries(
+    pool: &SqlitePool,
+    filter: &PostFilter,
+) -> anyhow::Result<(Vec<PostListItemWithTags>, i64)> {
+    let page = filter.page.max(1);
+    let per_page = filter.per_page.clamp(1, 100);
+
+    let mut count_qb: QueryBuilder<'_, Sqlite> =
+        QueryBuilder::new("SELECT COUNT(*) as cnt FROM posts p");
+    push_post_filters(&mut count_qb, filter);
+    let total: i64 = count_qb.build().fetch_one(pool).await?.try_get("cnt")?;
+
+    let total_pages = (total.saturating_add(per_page - 1) / per_page).max(1);
+    let effective_page = page.clamp(1, total_pages);
+    let offset = (effective_page - 1) * per_page;
+
+    let mut data_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+        "SELECT p.id, p.slug, p.title, p.summary, p.status, p.allow_pdf, \
+                p.template_version, p.content_hash, p.published_at, p.created_at, p.updated_at \
+         FROM posts p",
+    );
+    push_post_filters(&mut data_qb, filter);
+    data_qb
+        .push(" ORDER BY COALESCE(p.published_at, p.created_at) DESC, p.id DESC LIMIT ")
+        .push_bind(per_page)
+        .push(" OFFSET ")
+        .push_bind(offset);
+
+    let posts: Vec<PostListItem> = data_qb
+        .build_query_as::<PostListItem>()
+        .fetch_all(pool)
+        .await?;
+    let items = attach_tags_batch_for_list(pool, posts).await?;
+    Ok((items, total))
+}
+
 pub async fn list_published_posts(
     pool: &SqlitePool,
     page: i64,
@@ -156,6 +244,72 @@ pub async fn list_published_posts(
         per_page,
     };
     list_posts(pool, &filter).await
+}
+
+pub async fn list_published_post_summaries(
+    pool: &SqlitePool,
+    page: i64,
+    per_page: i64,
+    tag_slug: Option<&str>,
+) -> anyhow::Result<(Vec<PostListItemWithTags>, i64)> {
+    let filter = PostFilter {
+        status: Some("published".to_string()),
+        tag: tag_slug.map(|s| s.to_string()),
+        q: None,
+        page,
+        per_page,
+    };
+    list_post_summaries(pool, &filter).await
+}
+
+pub async fn list_archive_posts(pool: &SqlitePool) -> anyhow::Result<Vec<ArchivePostRow>> {
+    let posts = sqlx::query_as::<_, ArchivePostRow>(
+        "SELECT id, slug, title, published_at, created_at, updated_at \
+         FROM posts \
+         WHERE status = 'published' \
+         ORDER BY COALESCE(published_at, created_at) DESC, id DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(posts)
+}
+
+pub async fn get_adjacent_published_posts(
+    pool: &SqlitePool,
+    post_id: i64,
+    sort_ts: &str,
+) -> anyhow::Result<(Option<AdjacentPost>, Option<AdjacentPost>)> {
+    let prev_older = sqlx::query_as::<_, AdjacentPost>(
+        "SELECT slug, title \
+         FROM posts \
+         WHERE status = 'published' \
+           AND (COALESCE(published_at, created_at) < ? \
+                OR (COALESCE(published_at, created_at) = ? AND id < ?)) \
+         ORDER BY COALESCE(published_at, created_at) DESC, id DESC \
+         LIMIT 1",
+    )
+    .bind(sort_ts)
+    .bind(sort_ts)
+    .bind(post_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let next_newer = sqlx::query_as::<_, AdjacentPost>(
+        "SELECT slug, title \
+         FROM posts \
+         WHERE status = 'published' \
+           AND (COALESCE(published_at, created_at) > ? \
+                OR (COALESCE(published_at, created_at) = ? AND id > ?)) \
+         ORDER BY COALESCE(published_at, created_at) ASC, id ASC \
+         LIMIT 1",
+    )
+    .bind(sort_ts)
+    .bind(sort_ts)
+    .bind(post_id)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok((prev_older, next_newer))
 }
 
 pub async fn list_all_published_for_archive(pool: &SqlitePool) -> anyhow::Result<Vec<Post>> {
@@ -266,6 +420,8 @@ pub async fn create_post(pool: &SqlitePool, input: &NewPost) -> anyhow::Result<P
         input.published_at.clone()
     };
 
+    let mut tx = pool.begin().await?;
+
     let result = sqlx::query(
         "INSERT INTO posts (slug, title, summary, source_typ, rendered_html, toc_json, \
                             status, allow_pdf, template_version, content_hash, \
@@ -285,20 +441,21 @@ pub async fn create_post(pool: &SqlitePool, input: &NewPost) -> anyhow::Result<P
     .bind(&published_at)
     .bind(&now)
     .bind(&now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
     let post_id = result.last_insert_rowid();
-    let tags = set_post_tags(pool, post_id, &input.tags).await?;
+    let tags = set_post_tags_tx(&mut tx, post_id, &input.tags).await?;
     let post = sqlx::query_as::<_, Post>(
         "SELECT id, slug, title, summary, source_typ, rendered_html, toc_json, status, \
                 allow_pdf, template_version, content_hash, published_at, created_at, updated_at \
          FROM posts WHERE id = ?",
     )
     .bind(post_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     Ok(PostWithTags { post, tags })
 }
 
@@ -307,16 +464,19 @@ pub async fn update_post(
     id: i64,
     input: &UpdatePost,
 ) -> anyhow::Result<Option<PostWithTags>> {
+    let mut tx = pool.begin().await?;
+
     let existing = sqlx::query_as::<_, Post>(
         "SELECT id, slug, title, summary, source_typ, rendered_html, toc_json, status, \
                 allow_pdf, template_version, content_hash, published_at, created_at, updated_at \
          FROM posts WHERE id = ?",
     )
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
 
     let Some(existing) = existing else {
+        tx.rollback().await?;
         return Ok(None);
     };
 
@@ -351,19 +511,20 @@ pub async fn update_post(
     .bind(&published_at)
     .bind(&now)
     .bind(id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
-    let tags = set_post_tags(pool, id, &input.tags).await?;
+    let tags = set_post_tags_tx(&mut tx, id, &input.tags).await?;
     let post = sqlx::query_as::<_, Post>(
         "SELECT id, slug, title, summary, source_typ, rendered_html, toc_json, status, \
                 allow_pdf, template_version, content_hash, published_at, created_at, updated_at \
          FROM posts WHERE id = ?",
     )
     .bind(id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     Ok(Some(PostWithTags { post, tags }))
 }
 
@@ -375,17 +536,15 @@ pub async fn update_post_compiled(
     template_version: i64,
     content_hash: &str,
 ) -> anyhow::Result<()> {
-    let now = now_rfc3339();
     sqlx::query(
         "UPDATE posts \
-         SET rendered_html = ?, toc_json = ?, template_version = ?, content_hash = ?, updated_at = ? \
+         SET rendered_html = ?, toc_json = ?, template_version = ?, content_hash = ? \
          WHERE id = ?",
     )
     .bind(rendered_html)
     .bind(toc_json)
     .bind(template_version)
     .bind(content_hash)
-    .bind(&now)
     .bind(id)
     .execute(pool)
     .await?;
@@ -393,21 +552,33 @@ pub async fn update_post_compiled(
 }
 
 pub async fn delete_post(pool: &SqlitePool, id: i64) -> anyhow::Result<Option<Post>> {
+    let mut tx = pool.begin().await?;
+
     let existing = sqlx::query_as::<_, Post>(
         "SELECT id, slug, title, summary, source_typ, rendered_html, toc_json, status, \
                 allow_pdf, template_version, content_hash, published_at, created_at, updated_at \
          FROM posts WHERE id = ?",
     )
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
 
     if existing.is_some() {
         sqlx::query("DELETE FROM posts WHERE id = ?")
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
+
+        // Remove orphaned tags left behind after post deletion.
+        sqlx::query("DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM post_tags)")
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
     }
+
     Ok(existing)
 }
 
@@ -425,16 +596,14 @@ pub async fn get_tags_for_post(pool: &SqlitePool, post_id: i64) -> anyhow::Resul
     Ok(tags)
 }
 
-pub async fn set_post_tags(
-    pool: &SqlitePool,
+async fn set_post_tags_tx(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
     post_id: i64,
     tag_names: &[String],
 ) -> anyhow::Result<Vec<Tag>> {
-    let mut tx = pool.begin().await?;
-
     sqlx::query("DELETE FROM post_tags WHERE post_id = ?")
         .bind(post_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
     let mut seen = std::collections::HashSet::new();
@@ -453,18 +622,18 @@ pub async fn set_post_tags(
         sqlx::query("INSERT OR IGNORE INTO tags (name, slug) VALUES (?, ?)")
             .bind(name)
             .bind(&slug)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
 
         let tag = sqlx::query_as::<_, Tag>("SELECT id, name, slug FROM tags WHERE slug = ?")
             .bind(&slug)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
 
         sqlx::query("INSERT OR IGNORE INTO post_tags (post_id, tag_id) VALUES (?, ?)")
             .bind(post_id)
             .bind(tag.id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
 
         result_tags.push(tag);
@@ -472,9 +641,19 @@ pub async fn set_post_tags(
 
     // Remove orphaned tags so tag listings stay clean.
     sqlx::query("DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM post_tags)")
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
+    Ok(result_tags)
+}
+
+pub async fn set_post_tags(
+    pool: &SqlitePool,
+    post_id: i64,
+    tag_names: &[String],
+) -> anyhow::Result<Vec<Tag>> {
+    let mut tx = pool.begin().await?;
+    let result_tags = set_post_tags_tx(&mut tx, post_id, tag_names).await?;
     tx.commit().await?;
     Ok(result_tags)
 }
@@ -652,18 +831,40 @@ pub async fn get_site_settings(pool: &SqlitePool) -> anyhow::Result<SiteSettings
     })
 }
 
+async fn set_setting_tx(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    key: &str,
+    value: &str,
+    now: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(key)
+    .bind(value)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 pub async fn save_site_settings(pool: &SqlitePool, settings: &SiteSettings) -> anyhow::Result<()> {
-    set_setting(pool, "site_title", &settings.site_title).await?;
-    set_setting(pool, "site_subtitle", &settings.site_subtitle).await?;
-    set_setting(pool, "site_url", &settings.site_url).await?;
-    set_setting(pool, "author_name", &settings.author_name).await?;
-    set_setting(
-        pool,
+    let now = now_rfc3339();
+    let mut tx = pool.begin().await?;
+    set_setting_tx(&mut tx, "site_title", &settings.site_title, &now).await?;
+    set_setting_tx(&mut tx, "site_subtitle", &settings.site_subtitle, &now).await?;
+    set_setting_tx(&mut tx, "site_url", &settings.site_url, &now).await?;
+    set_setting_tx(&mut tx, "author_name", &settings.author_name, &now).await?;
+    set_setting_tx(
+        &mut tx,
         "pdf_allowed_image_hosts",
         &settings.pdf_allowed_image_hosts,
+        &now,
     )
     .await?;
-    set_setting(pool, "uploader_config", &settings.uploader_config).await?;
+    set_setting_tx(&mut tx, "uploader_config", &settings.uploader_config, &now).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -745,4 +946,374 @@ pub async fn purge_expired_sessions(pool: &SqlitePool) -> anyhow::Result<u64> {
         .execute(pool)
         .await?;
     Ok(res.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::init_pool;
+
+    async fn test_pool() -> (tempfile::TempDir, SqlitePool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("queries_test.db");
+        let pool = init_pool(&db_path).await.expect("init_pool");
+        (dir, pool)
+    }
+
+    fn sample_new_post(
+        slug: &str,
+        title: &str,
+        summary: &str,
+        status: &str,
+        published_at: Option<&str>,
+        tags: &[&str],
+    ) -> NewPost {
+        NewPost {
+            slug: slug.to_string(),
+            title: title.to_string(),
+            summary: summary.to_string(),
+            source_typ: "= Sample\n\nBody.\n".to_string(),
+            rendered_html: "<h1>Sample</h1><p>Body.</p>".to_string(),
+            toc_json: "[]".to_string(),
+            status: status.to_string(),
+            allow_pdf: true,
+            template_version: 1,
+            content_hash: "hash-v1".to_string(),
+            published_at: published_at.map(str::to_string),
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_post_summaries_page_clamping_and_like_escaping() {
+        let (_dir, pool) = test_pool().await;
+
+        create_post(
+            &pool,
+            &sample_new_post(
+                "post-pct",
+                "100% Pure Rust",
+                "fast_safe engine",
+                "published",
+                Some("2026-01-01T00:00:00Z"),
+                &["Rust"],
+            ),
+        )
+        .await
+        .expect("create post-pct");
+
+        create_post(
+            &pool,
+            &sample_new_post(
+                "post-plain",
+                "1000 Pure Ideas",
+                "fastXsafe engine",
+                "published",
+                Some("2026-01-02T00:00:00Z"),
+                &["Notes"],
+            ),
+        )
+        .await
+        .expect("create post-plain");
+
+        create_post(
+            &pool,
+            &sample_new_post(
+                "post-backslash",
+                r"Path C:\bin\app",
+                "Windows tools",
+                "published",
+                Some("2026-01-03T00:00:00Z"),
+                &["Rust"],
+            ),
+        )
+        .await
+        .expect("create post-backslash");
+
+        // Out-of-range page 99 clamps to the last page (page 2 of 2 when per_page = 2).
+        let (items, total) = list_post_summaries(
+            &pool,
+            &PostFilter {
+                status: Some("published".to_string()),
+                tag: None,
+                q: None,
+                page: 99,
+                per_page: 2,
+            },
+        )
+        .await
+        .expect("list_post_summaries clamped");
+        assert_eq!(total, 3);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].post.slug, "post-pct");
+        assert_eq!(items[0].tags.len(), 1);
+        assert_eq!(items[0].tags[0].slug, "rust");
+
+        // Page <= 0 clamps to page 1.
+        let (first_page, _) = list_published_post_summaries(&pool, 0, 2, None)
+            .await
+            .expect("list_published_post_summaries");
+        assert_eq!(first_page.len(), 2);
+        assert_eq!(first_page[0].post.slug, "post-backslash");
+        assert_eq!(first_page[1].post.slug, "post-plain");
+
+        // Escaping '%' must match literal '%' only, not "1000".
+        let (pct_hits, pct_total) = list_post_summaries(
+            &pool,
+            &PostFilter {
+                q: Some("100%".to_string()),
+                ..PostFilter::default()
+            },
+        )
+        .await
+        .expect("search literal %");
+        assert_eq!(pct_total, 1);
+        assert_eq!(pct_hits[0].post.slug, "post-pct");
+
+        // Escaping '_' must match literal '_' only, not "fastXsafe".
+        let (underscore_hits, underscore_total) = list_post_summaries(
+            &pool,
+            &PostFilter {
+                q: Some("fast_safe".to_string()),
+                ..PostFilter::default()
+            },
+        )
+        .await
+        .expect("search literal _");
+        assert_eq!(underscore_total, 1);
+        assert_eq!(underscore_hits[0].post.slug, "post-pct");
+
+        // Escaping '\' must match literal backslash.
+        let (bs_hits, bs_total) = list_post_summaries(
+            &pool,
+            &PostFilter {
+                q: Some(r"C:\bin".to_string()),
+                ..PostFilter::default()
+            },
+        )
+        .await
+        .expect("search literal backslash");
+        assert_eq!(bs_total, 1);
+        assert_eq!(bs_hits[0].post.slug, "post-backslash");
+
+        // Archive query returns published rows in reverse chronological order.
+        let archive = list_archive_posts(&pool).await.expect("list_archive_posts");
+        assert_eq!(archive.len(), 3);
+        assert_eq!(archive[0].slug, "post-backslash");
+        assert_eq!(archive[2].slug, "post-pct");
+    }
+
+    #[tokio::test]
+    async fn test_delete_post_cleans_up_orphan_tags() {
+        let (_dir, pool) = test_pool().await;
+
+        let p1 = create_post(
+            &pool,
+            &sample_new_post(
+                "p1",
+                "Post 1",
+                "",
+                "published",
+                Some("2026-01-01T00:00:00Z"),
+                &["shared", "ephemeral"],
+            ),
+        )
+        .await
+        .expect("create p1");
+
+        let p2 = create_post(
+            &pool,
+            &sample_new_post(
+                "p2",
+                "Post 2",
+                "",
+                "published",
+                Some("2026-01-02T00:00:00Z"),
+                &["shared"],
+            ),
+        )
+        .await
+        .expect("create p2");
+
+        let deleted = delete_post(&pool, p1.post.id)
+            .await
+            .expect("delete p1");
+        assert!(deleted.is_some());
+
+        let tags = list_tags_with_counts(&pool, false)
+            .await
+            .expect("list tags after p1 delete");
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].slug, "shared");
+        assert_eq!(tags[0].post_count, 1);
+
+        let deleted2 = delete_post(&pool, p2.post.id)
+            .await
+            .expect("delete p2");
+        assert!(deleted2.is_some());
+
+        let remaining_tags = list_tags_with_counts(&pool, false)
+            .await
+            .expect("list tags after p2 delete");
+        assert!(remaining_tags.is_empty(), "all orphan tags should be removed");
+    }
+
+    #[tokio::test]
+    async fn test_update_post_compiled_preserves_updated_at() {
+        let (_dir, pool) = test_pool().await;
+
+        let created = create_post(
+            &pool,
+            &sample_new_post(
+                "compiled-check",
+                "Compiled Check",
+                "",
+                "published",
+                Some("2026-01-01T00:00:00Z"),
+                &[],
+            ),
+        )
+        .await
+        .expect("create post");
+
+        let sentinel_ts = "2025-06-15T12:34:56Z";
+        sqlx::query("UPDATE posts SET updated_at = ? WHERE id = ?")
+            .bind(sentinel_ts)
+            .bind(created.post.id)
+            .execute(&pool)
+            .await
+            .expect("set sentinel updated_at");
+
+        update_post_compiled(
+            &pool,
+            created.post.id,
+            "<p>Recompiled</p>",
+            r#"[{"id":"h1","level":1,"text":"Title"}]"#,
+            4,
+            "hash-v4",
+        )
+        .await
+        .expect("update_post_compiled");
+
+        let fetched = get_post_by_id(&pool, created.post.id)
+            .await
+            .expect("get_post_by_id")
+            .expect("post exists");
+        assert_eq!(fetched.post.rendered_html, "<p>Recompiled</p>");
+        assert_eq!(
+            fetched.post.toc_json,
+            r#"[{"id":"h1","level":1,"text":"Title"}]"#
+        );
+        assert_eq!(fetched.post.template_version, 4);
+        assert_eq!(fetched.post.content_hash, "hash-v4");
+        assert_eq!(
+            fetched.post.updated_at, sentinel_ts,
+            "update_post_compiled must preserve updated_at"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_adjacent_published_posts() {
+        let (_dir, pool) = test_pool().await;
+
+        let p1 = create_post(
+            &pool,
+            &sample_new_post(
+                "oldest",
+                "Oldest Post",
+                "",
+                "published",
+                Some("2026-01-01T00:00:00Z"),
+                &[],
+            ),
+        )
+        .await
+        .expect("create p1");
+
+        let p2 = create_post(
+            &pool,
+            &sample_new_post(
+                "mid-a",
+                "Mid A",
+                "",
+                "published",
+                Some("2026-01-02T00:00:00Z"),
+                &[],
+            ),
+        )
+        .await
+        .expect("create p2");
+
+        let p3 = create_post(
+            &pool,
+            &sample_new_post(
+                "mid-b",
+                "Mid B",
+                "",
+                "published",
+                Some("2026-01-02T00:00:00Z"),
+                &[],
+            ),
+        )
+        .await
+        .expect("create p3");
+
+        // Draft between p3 and p4 must be skipped.
+        create_post(
+            &pool,
+            &sample_new_post(
+                "hidden-draft",
+                "Hidden Draft",
+                "",
+                "draft",
+                Some("2026-01-02T12:00:00Z"),
+                &[],
+            ),
+        )
+        .await
+        .expect("create draft");
+
+        let p4 = create_post(
+            &pool,
+            &sample_new_post(
+                "newest",
+                "Newest Post",
+                "",
+                "published",
+                Some("2026-01-03T00:00:00Z"),
+                &[],
+            ),
+        )
+        .await
+        .expect("create p4");
+
+        let ts1 = p1.post.published_at.as_deref().unwrap();
+        let ts2 = p2.post.published_at.as_deref().unwrap();
+        let ts3 = p3.post.published_at.as_deref().unwrap();
+        let ts4 = p4.post.published_at.as_deref().unwrap();
+
+        let (prev1, next1) = get_adjacent_published_posts(&pool, p1.post.id, ts1)
+            .await
+            .expect("adjacent p1");
+        assert!(prev1.is_none());
+        assert_eq!(next1.as_ref().map(|p| p.slug.as_str()), Some("mid-a"));
+
+        let (prev2, next2) = get_adjacent_published_posts(&pool, p2.post.id, ts2)
+            .await
+            .expect("adjacent p2");
+        assert_eq!(prev2.as_ref().map(|p| p.slug.as_str()), Some("oldest"));
+        assert_eq!(next2.as_ref().map(|p| p.slug.as_str()), Some("mid-b"));
+
+        let (prev3, next3) = get_adjacent_published_posts(&pool, p3.post.id, ts3)
+            .await
+            .expect("adjacent p3");
+        assert_eq!(prev3.as_ref().map(|p| p.slug.as_str()), Some("mid-a"));
+        assert_eq!(next3.as_ref().map(|p| p.slug.as_str()), Some("newest"));
+
+        let (prev4, next4) = get_adjacent_published_posts(&pool, p4.post.id, ts4)
+            .await
+            .expect("adjacent p4");
+        assert_eq!(prev4.as_ref().map(|p| p.slug.as_str()), Some("mid-b"));
+        assert!(next4.is_none());
+    }
 }

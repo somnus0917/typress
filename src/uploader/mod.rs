@@ -37,33 +37,59 @@ pub enum UploaderMode {
     Disabled,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
 /// Persistent image uploader configuration stored in SQLite settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UploaderConfig {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub mode: UploaderMode,
 
     // Cloudflare ImgBed (cloudflare-imgbed on Cloudflare Pages)
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub base_url: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub upload_path: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub auth_code: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub api_token: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub upload_channel: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub upload_folder: String,
 
     // Custom HTTP multipart uploader
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub custom_endpoint: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub custom_file_field: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub custom_headers: BTreeMap<String, String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub custom_response_path: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub custom_url_prefix: String,
 
     // Cloudflare R2 (S3-compatible API with AWS SigV4)
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub r2_account_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub r2_bucket: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub r2_access_key_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub r2_secret_access_key: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub r2_public_base_url: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub r2_prefix: String,
 }
 
@@ -1185,5 +1211,32 @@ mod tests {
         );
         assert_eq!(extension_from_filename_or_mime("shot.PNG", "image/png"), "png");
         assert_eq!(extension_from_filename_or_mime("noext", "image/jpeg"), "jpg");
+    }
+
+    #[test]
+    fn test_uploader_config_deserializes_nulls_to_defaults() {
+        let raw = json!({
+            "mode": null,
+            "base_url": "https://img.example.com",
+            "upload_channel": null,
+            "auth_code": null,
+            "api_token": null,
+            "r2_secret_access_key": null,
+            "custom_headers": null
+        });
+        let cfg: UploaderConfig = serde_json::from_value(raw).expect("null fields must deserialize");
+        assert_eq!(cfg.mode, UploaderMode::CloudflareImgbed);
+        assert_eq!(cfg.base_url, "https://img.example.com");
+        assert_eq!(cfg.upload_path, DEFAULT_IMGBED_UPLOAD_PATH);
+        assert_eq!(cfg.upload_folder, DEFAULT_IMGBED_UPLOAD_FOLDER);
+        assert_eq!(cfg.upload_channel, "");
+        assert_eq!(cfg.auth_code, "");
+        assert_eq!(cfg.api_token, "");
+        assert_eq!(cfg.r2_secret_access_key, "");
+        assert!(cfg.custom_headers.is_empty());
+
+        // Empty JSON object still preserves UploaderConfig::default() non-empty defaults.
+        let from_empty: UploaderConfig = serde_json::from_str("{}").expect("empty object");
+        assert_eq!(from_empty, UploaderConfig::default());
     }
 }

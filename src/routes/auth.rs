@@ -1,5 +1,5 @@
 use axum::extract::State;
-use axum::http::header::{HeaderMap, SET_COOKIE};
+use axum::http::header::{HeaderMap, RETRY_AFTER, SET_COOKIE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -30,17 +30,42 @@ struct AuthMeResponse {
     username: Option<String>,
 }
 
-async fn login(State(state): State<AppState>, Json(payload): Json<LoginRequest>) -> Response {
+async fn login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<LoginRequest>,
+) -> Response {
+    let client_key = auth::extract_client_key(&headers);
+    let rate_check = state.login_limiter.lock().check_allowed(&client_key);
+    if let Err(retry_after) = rate_check {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": format!("Too many login attempts. Please retry in {retry_after} seconds."),
+                "retry_after": retry_after,
+            })),
+        )
+            .into_response();
+        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(RETRY_AFTER, val);
+        }
+        return resp;
+    }
+
     let username_ok = payload.username.trim() == state.config.admin_username;
     let password_ok = auth::verify_password(&payload.password, &state.admin_password_hash);
 
     if !username_ok || !password_ok {
+        state.login_limiter.lock().record_failure(&client_key);
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "Invalid username or password" })),
         )
             .into_response();
     }
+
+    state.login_limiter.lock().record_success(&client_key);
+    let _ = queries::purge_expired_sessions(&state.pool).await;
 
     match auth::create_session(&state.pool, state.config.session_ttl_hours).await {
         Ok((token, _session)) => {
@@ -71,6 +96,14 @@ async fn login(State(state): State<AppState>, Json(payload): Json<LoginRequest>)
 }
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !auth::verify_csrf_header(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Missing or invalid X-Requested-With header" })),
+        )
+            .into_response();
+    }
+
     if let Some(token) = auth::extract_session_token_from_headers(&headers) {
         let token_hash = auth::hash_session_token(&token);
         if let Err(err) = queries::delete_session(&state.pool, &token_hash).await {

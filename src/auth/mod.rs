@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::time::{Duration as StdDuration, Instant};
+
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
@@ -17,6 +20,96 @@ pub const SESSION_COOKIE_NAME: &str = "typress_session";
 pub const CSRF_HEADER_NAME: &str = "x-requested-with";
 pub const CSRF_HEADER_VALUE: &str = "typress";
 pub const ADMIN_PASSWORD_HASH_SETTING: &str = "admin_password_hash";
+
+const LOGIN_RATE_LIMIT_WINDOW: StdDuration = StdDuration::from_secs(300);
+const LOGIN_RATE_LIMIT_MAX_FAILURES: usize = 10;
+
+/// Sliding-window login rate limiter keyed by client identifier.
+#[derive(Debug)]
+pub struct LoginRateLimiter {
+    attempts: HashMap<String, Vec<Instant>>,
+    window: StdDuration,
+    max_failures: usize,
+}
+
+impl Default for LoginRateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoginRateLimiter {
+    pub fn new() -> Self {
+        Self {
+            attempts: HashMap::new(),
+            window: LOGIN_RATE_LIMIT_WINDOW,
+            max_failures: LOGIN_RATE_LIMIT_MAX_FAILURES,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limits(window: StdDuration, max_failures: usize) -> Self {
+        Self {
+            attempts: HashMap::new(),
+            window,
+            max_failures,
+        }
+    }
+
+    pub fn check_allowed(&mut self, key: &str) -> Result<(), u64> {
+        let now = Instant::now();
+        if let Some(list) = self.attempts.get_mut(key) {
+            list.retain(|ts| now.saturating_duration_since(*ts) < self.window);
+            if list.len() >= self.max_failures {
+                let blocking_idx = list.len() - self.max_failures;
+                let blocking_ts = list[blocking_idx];
+                let elapsed = now.saturating_duration_since(blocking_ts);
+                let remaining = self.window.saturating_sub(elapsed);
+                let retry_after =
+                    (remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)).max(1);
+                return Err(retry_after);
+            }
+            if list.is_empty() {
+                self.attempts.remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record_failure(&mut self, key: &str) {
+        let now = Instant::now();
+        let window = self.window;
+        self.attempts.retain(|_, list| {
+            list.retain(|ts| now.saturating_duration_since(*ts) < window);
+            !list.is_empty()
+        });
+        self.attempts.entry(key.to_string()).or_default().push(now);
+    }
+
+    pub fn record_success(&mut self, key: &str) {
+        self.attempts.remove(key);
+    }
+}
+
+pub fn extract_client_key(headers: &HeaderMap) -> String {
+    if let Some(ip) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ip.to_string();
+    }
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+            return first.to_string();
+        }
+    }
+    "global".to_string()
+}
 
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
     let salt = SaltString::generate(&mut OsRng);
@@ -208,5 +301,54 @@ mod tests {
         assert!(!verify_csrf_header(&headers));
         headers.insert(CSRF_HEADER_NAME, HeaderValue::from_static("typress"));
         assert!(verify_csrf_header(&headers));
+    }
+
+    #[test]
+    fn login_rate_limiter_blocks_and_resets_on_success() {
+        let mut limiter = LoginRateLimiter::new();
+        for _ in 0..9 {
+            limiter.record_failure("203.0.113.10");
+            assert!(limiter.check_allowed("203.0.113.10").is_ok());
+        }
+
+        limiter.record_failure("203.0.113.10");
+        let err = limiter.check_allowed("203.0.113.10").unwrap_err();
+        assert!((1..=300).contains(&err));
+
+        // Unrelated client key remains unaffected.
+        assert!(limiter.check_allowed("198.51.100.7").is_ok());
+
+        // Successful login clears prior failures.
+        limiter.record_success("203.0.113.10");
+        assert!(limiter.check_allowed("203.0.113.10").is_ok());
+    }
+
+    #[test]
+    fn login_rate_limiter_expires_and_prunes_stale_entries() {
+        let mut limiter = LoginRateLimiter::with_limits(StdDuration::from_millis(40), 2);
+        limiter.record_failure("stale-ip");
+        limiter.record_failure("stale-ip");
+        assert!(limiter.check_allowed("stale-ip").is_err());
+
+        std::thread::sleep(StdDuration::from_millis(60));
+
+        limiter.record_failure("fresh-ip");
+        assert!(!limiter.attempts.contains_key("stale-ip"));
+        assert!(limiter.check_allowed("stale-ip").is_ok());
+    }
+
+    #[test]
+    fn extract_client_key_priority() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(extract_client_key(&headers), "global");
+
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.2, 10.0.0.1"),
+        );
+        assert_eq!(extract_client_key(&headers), "198.51.100.2");
+
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.5"));
+        assert_eq!(extract_client_key(&headers), "203.0.113.5");
     }
 }

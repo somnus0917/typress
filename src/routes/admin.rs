@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
@@ -107,16 +109,17 @@ async fn list_posts(
         per_page,
     };
 
-    match queries::list_posts(&state.pool, &filter).await {
+    match queries::list_post_summaries(&state.pool, &filter).await {
         Ok((items, total)) => {
             let total_pages = ((total + per_page - 1) / per_page).max(1);
+            let clamped_page = page.clamp(1, total_pages);
             (
                 StatusCode::OK,
                 Json(json!({
                     "items": items,
                     "posts": items,
                     "total": total,
-                    "page": page,
+                    "page": clamped_page,
                     "per_page": per_page,
                     "total_pages": total_pages,
                 })),
@@ -275,6 +278,7 @@ async fn create_post(State(state): State<AppState>, Json(payload): Json<PostPayl
             Json(json!({
                 "post": created,
                 "diagnostics": compiled.diagnostics,
+                "compiled_ok": compiled.ok,
                 "id": created.post.id,
                 "slug": created.post.slug,
             })),
@@ -383,6 +387,7 @@ async fn update_post(
                 Json(json!({
                     "post": updated,
                     "diagnostics": compiled.diagnostics,
+                    "compiled_ok": compiled.ok,
                     "id": updated.post.id,
                     "slug": updated.post.slug,
                 })),
@@ -464,6 +469,7 @@ async fn preview_html(
         .engine
         .compile_html(&payload.source_typ, &tpl_code)
         .await;
+    let chrome = crate::routes::public::load_site_chrome(&state).await;
     (
         StatusCode::OK,
         Json(json!({
@@ -471,6 +477,7 @@ async fn preview_html(
             "html": out.html,
             "toc": out.toc,
             "diagnostics": out.diagnostics,
+            "custom_css": chrome.custom_css,
         })),
     )
         .into_response()
@@ -595,6 +602,8 @@ async fn update_template(
         }
     };
 
+    state.invalidate_site_cache();
+
     let mut recompile_started = false;
     if payload.recompile_all {
         recompile_started = spawn_recompile_all(state.clone(), created.version, created.typst_code.clone());
@@ -671,6 +680,8 @@ async fn rollback_template(
         }
     };
 
+    state.invalidate_site_cache();
+
     let mut recompile_started = false;
     if payload.recompile_all {
         recompile_started = spawn_recompile_all(state.clone(), created.version, created.typst_code.clone());
@@ -688,12 +699,14 @@ async fn rollback_template(
         .into_response()
 }
 
+fn is_recompile_stale(state: &AppState, generation: u64) -> bool {
+    state.recompile_generation.load(Ordering::SeqCst) != generation
+}
+
 fn spawn_recompile_all(state: AppState, version: i64, template_code: String) -> bool {
-    {
+    let generation = {
         let mut status = state.recompile_status.write();
-        if status.running {
-            return false;
-        }
+        let generation = state.recompile_generation.fetch_add(1, Ordering::SeqCst) + 1;
         *status = RecompileStatus {
             running: true,
             total: 0,
@@ -702,35 +715,53 @@ fn spawn_recompile_all(state: AppState, version: i64, template_code: String) -> 
             started_at: Some(Utc::now().to_rfc3339()),
             finished_at: None,
         };
-    }
+        generation
+    };
 
     tokio::spawn(async move {
+        if is_recompile_stale(&state, generation) {
+            return;
+        }
+
         let posts = match queries::list_all_published_full(&state.pool).await {
             Ok(p) => p,
             Err(err) => {
                 let mut status = state.recompile_status.write();
-                status.running = false;
-                status.finished_at = Some(Utc::now().to_rfc3339());
-                status.failed.push(RecompileFailure {
-                    post_id: 0,
-                    slug: String::new(),
-                    title: "Database query".to_string(),
-                    error: err.to_string(),
-                });
+                if !is_recompile_stale(&state, generation) {
+                    status.running = false;
+                    status.finished_at = Some(Utc::now().to_rfc3339());
+                    status.failed.push(RecompileFailure {
+                        post_id: 0,
+                        slug: String::new(),
+                        title: "Database query".to_string(),
+                        error: err.to_string(),
+                    });
+                }
                 return;
             }
         };
 
         {
             let mut status = state.recompile_status.write();
+            if is_recompile_stale(&state, generation) {
+                return;
+            }
             status.total = posts.len();
         }
 
         for post in posts {
+            if is_recompile_stale(&state, generation) {
+                return;
+            }
+
             let compiled = state
                 .engine
                 .compile_html(&post.source_typ, &template_code)
                 .await;
+
+            if is_recompile_stale(&state, generation) {
+                return;
+            }
 
             if compiled.ok {
                 let toc_json =
@@ -747,6 +778,9 @@ fn spawn_recompile_all(state: AppState, version: i64, template_code: String) -> 
                 .await
                 {
                     let mut status = state.recompile_status.write();
+                    if state.recompile_generation.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
                     status.failed.push(RecompileFailure {
                         post_id: post.id,
                         slug: post.slug.clone(),
@@ -765,6 +799,9 @@ fn spawn_recompile_all(state: AppState, version: i64, template_code: String) -> 
                     .collect::<Vec<_>>()
                     .join("; ");
                 let mut status = state.recompile_status.write();
+                if state.recompile_generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
                 status.failed.push(RecompileFailure {
                     post_id: post.id,
                     slug: post.slug,
@@ -778,12 +815,17 @@ fn spawn_recompile_all(state: AppState, version: i64, template_code: String) -> 
             }
 
             let mut status = state.recompile_status.write();
+            if state.recompile_generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
             status.done += 1;
         }
 
         let mut status = state.recompile_status.write();
-        status.running = false;
-        status.finished_at = Some(Utc::now().to_rfc3339());
+        if state.recompile_generation.load(Ordering::SeqCst) == generation {
+            status.running = false;
+            status.finished_at = Some(Utc::now().to_rfc3339());
+        }
     });
 
     true
@@ -794,19 +836,20 @@ async fn recompile_status(State(state): State<AppState>) -> Json<RecompileStatus
 }
 
 fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
-        return Some("image/png");
+    if let Some(ext) = remote_images::detect_image_magic(bytes) {
+        return match ext {
+            "png" => Some("image/png"),
+            "jpg" => Some("image/jpeg"),
+            "gif" => Some("image/gif"),
+            "webp" => Some("image/webp"),
+            "svg" => Some("image/svg+xml"),
+            _ => None,
+        };
     }
-    if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
-        return Some("image/jpeg");
-    }
-    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
-        return Some("image/gif");
-    }
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp");
-    }
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis") {
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+    {
         return Some("image/avif");
     }
     None
@@ -815,7 +858,6 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
 async fn upload_image_handler(State(state): State<AppState>, mut multipart: Multipart) -> Response {
     let max_bytes = state.config.max_upload_bytes();
     let mut file_name = "image.png".to_string();
-    let mut content_type: Option<String> = None;
     let mut file_bytes: Option<Vec<u8>> = None;
 
     while let Ok(Some(field)) = multipart.next_field().await {
@@ -828,7 +870,6 @@ async fn upload_image_handler(State(state): State<AppState>, mut multipart: Mult
                 file_name = trimmed.to_string();
             }
         }
-        content_type = field.content_type().map(|s| s.to_string());
         match field.bytes().await {
             Ok(data) => {
                 if data.len() > max_bytes {
@@ -869,24 +910,12 @@ async fn upload_image_handler(State(state): State<AppState>, mut multipart: Mult
             .into_response();
     }
 
-    let detected_mime = sniff_image_mime(&bytes);
-    let declared_ok = content_type
-        .as_deref()
-        .map(|ct| ct.starts_with("image/"))
-        .unwrap_or(false);
-
-    let effective_mime = match detected_mime {
-        Some(m) => m.to_string(),
-        None if declared_ok && content_type.as_deref() == Some("image/svg+xml") => {
-            "image/svg+xml".to_string()
-        }
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "Unsupported or invalid image format" })),
-            )
-                .into_response();
-        }
+    let Some(effective_mime) = sniff_image_mime(&bytes) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Unsupported or invalid image format" })),
+        )
+            .into_response();
     };
 
     let settings = queries::get_site_settings(&state.pool)
@@ -896,10 +925,10 @@ async fn upload_image_handler(State(state): State<AppState>, mut multipart: Mult
         serde_json::from_str(&settings.uploader_config).unwrap_or_default();
 
     match uploader::upload_image(
-        state.engine.http_client(),
+        &state.upload_http_client,
         &uploader_cfg,
         &file_name,
-        &effective_mime,
+        effective_mime,
         bytes,
     )
     .await
@@ -1013,6 +1042,8 @@ async fn update_settings(
             .into_response();
     }
 
+    state.invalidate_site_cache();
+
     (
         StatusCode::OK,
         Json(json!({
@@ -1067,6 +1098,32 @@ async fn test_uploader(State(state): State<AppState>, body: Bytes) -> Response {
         None => existing_uploader,
     };
 
-    let res = uploader::test_uploader(state.engine.http_client(), &cfg).await;
+    let res = uploader::test_uploader(&state.upload_http_client, &cfg).await;
     (StatusCode::OK, Json(res)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sniff_image_mime_validates_magic_bytes_strictly() {
+        assert_eq!(
+            sniff_image_mime(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+            Some("image/png")
+        );
+        assert_eq!(sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(sniff_image_mime(b"GIF89a\x01\x00"), Some("image/gif"));
+        assert_eq!(sniff_image_mime(b"RIFF\x10\x00\x00\x00WEBP"), Some("image/webp"));
+        assert_eq!(
+            sniff_image_mime(b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00"),
+            Some("image/avif")
+        );
+        assert_eq!(
+            sniff_image_mime(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
+            Some("image/svg+xml")
+        );
+        assert_eq!(sniff_image_mime(b"<!DOCTYPE html><html><svg></svg></html>"), None);
+        assert_eq!(sniff_image_mime(b"<script>alert(1)</script>"), None);
+    }
 }

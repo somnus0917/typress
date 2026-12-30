@@ -18,6 +18,10 @@
           <span class="meta-dot" aria-hidden="true">·</span>
           <span>更新于 <time>{{ updated_at_display }}</time></span>
           {% endif %}
+          <span class="meta-dot" aria-hidden="true">·</span>
+          <span>{{ word_count }} 字</span>
+          <span class="meta-dot" aria-hidden="true">·</span>
+          <span>约 {{ reading_minutes }} 分钟阅读</span>
         </div>
         {% if allow_pdf %}
         <a class="pdf-button" href="/posts/{{ post_slug }}/pdf" target="_blank" rel="noopener">
@@ -42,6 +46,23 @@
     <div class="prose typ-content">
       {{ rendered_html|safe }}
     </div>
+
+    {% if prev_post.is_some() || next_post.is_some() %}
+    <nav class="post-nav" aria-label="相邻文章导航">
+      {% if let Some(prev) = prev_post %}
+      <a class="post-nav-card post-nav-prev" href="/posts/{{ prev.slug }}" rel="prev">
+        <span class="post-nav-label">← 上一篇</span>
+        <span class="post-nav-title">{{ prev.title }}</span>
+      </a>
+      {% endif %}
+      {% if let Some(next) = next_post %}
+      <a class="post-nav-card post-nav-next" href="/posts/{{ next.slug }}" rel="next">
+        <span class="post-nav-label">下一篇 →</span>
+        <span class="post-nav-title">{{ next.title }}</span>
+      </a>
+      {% endif %}
+    </nav>
+    {% endif %}
 
     <footer class="post-footer">
       <a class="post-footer-back" href="/">← 返回首页</a>
@@ -95,6 +116,83 @@
     }, { rootMargin: '-12% 0px -72% 0px', threshold: 0 });
 
     targets.forEach(function (el) { observer.observe(el); });
+  })();
+
+  (function () {
+    var blocks = document.querySelectorAll('.prose pre');
+    if (!blocks.length) return;
+
+    function fallbackCopy(text) {
+      return new Promise(function (resolve, reject) {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.left = '-9999px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        try {
+          var ok = document.execCommand('copy');
+          document.body.removeChild(ta);
+          if (ok) resolve();
+          else reject(new Error('copy failed'));
+        } catch (err) {
+          document.body.removeChild(ta);
+          reject(err);
+        }
+      });
+    }
+
+    function copyText(text) {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        return navigator.clipboard.writeText(text).catch(function () {
+          return fallbackCopy(text);
+        });
+      }
+      return fallbackCopy(text);
+    }
+
+    Array.prototype.forEach.call(blocks, function (pre) {
+      if (!pre.parentNode || pre.parentNode.classList.contains('code-block-wrap')) return;
+      var wrap = document.createElement('div');
+      wrap.className = 'code-block-wrap';
+      pre.parentNode.insertBefore(wrap, pre);
+      wrap.appendChild(pre);
+
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'code-copy-btn';
+      btn.setAttribute('aria-label', '复制代码');
+      btn.textContent = '复制';
+
+      var timer = null;
+      btn.addEventListener('click', function () {
+        var codeEl = pre.querySelector('code');
+        var text = codeEl ? codeEl.textContent : pre.textContent;
+        copyText(text || '').then(function () {
+          btn.textContent = '已复制';
+          btn.classList.add('is-copied');
+          if (timer) window.clearTimeout(timer);
+          timer = window.setTimeout(function () {
+            btn.textContent = '复制';
+            btn.classList.remove('is-copied');
+            timer = null;
+          }, 1800);
+        }).catch(function () {
+          btn.textContent = '复制失败';
+          if (timer) window.clearTimeout(timer);
+          timer = window.setTimeout(function () {
+            btn.textContent = '复制';
+            timer = null;
+          }, 1800);
+        });
+      });
+
+      wrap.appendChild(btn);
+    });
   })();
 </script>
 {% endblock %}

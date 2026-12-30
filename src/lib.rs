@@ -5,11 +5,19 @@ pub mod routes;
 pub mod typst_engine;
 pub mod uploader;
 
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::time::Duration;
 
+use anyhow::Context;
+use axum::extract::Request;
+use axum::http::header::{REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS};
+use axum::http::HeaderValue;
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::Router;
 use chrono::Utc;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tower_http::compression::CompressionLayer;
@@ -42,13 +50,46 @@ pub struct RecompileStatus {
     pub finished_at: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SiteChromeCache {
+    pub settings: SiteSettings,
+    pub custom_css: String,
+    pub template_version: i64,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
     pub config: Arc<Config>,
     pub engine: TypstEngine,
+    pub upload_http_client: reqwest::Client,
     pub admin_password_hash: Arc<String>,
     pub recompile_status: Arc<RwLock<RecompileStatus>>,
+    pub site_cache: Arc<RwLock<Option<SiteChromeCache>>>,
+    pub login_limiter: Arc<Mutex<auth::LoginRateLimiter>>,
+    pub recompile_generation: Arc<AtomicU64>,
+    pub asset_version: Arc<String>,
+}
+
+impl AppState {
+    pub fn invalidate_site_cache(&self) {
+        *self.site_cache.write() = None;
+    }
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    headers
+        .entry(REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("strict-origin-when-cross-origin"));
+    headers
+        .entry(X_FRAME_OPTIONS)
+        .or_insert(HeaderValue::from_static("SAMEORIGIN"));
+    resp
 }
 
 pub fn build_app(state: AppState) -> Router {
@@ -58,6 +99,7 @@ pub fn build_app(state: AppState) -> Router {
         .merge(routes::admin::router(state.clone()))
         .merge(routes::static_assets::router())
         .fallback(routes::public::not_found_handler)
+        .layer(middleware::from_fn(security_headers))
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -67,6 +109,7 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<AppState> {
     config.ensure_dirs()?;
 
     let pool = db::init_pool(&config.db_path()).await?;
+    let _ = queries::purge_expired_sessions(&pool).await;
     let admin_password_hash = auth::resolve_admin_password_hash(&pool, config).await?;
 
     let engine = TypstEngine::new(
@@ -75,6 +118,13 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<AppState> {
         config.packages_dir(),
         config.max_concurrent_compiles,
     )?;
+
+    let upload_http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(45))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .user_agent("TyPress/0.1")
+        .build()
+        .context("failed to build upload HTTP client")?;
 
     // Idempotent seed: default template
     let active_tpl =
@@ -132,12 +182,19 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<AppState> {
         queries::create_post(&pool, &welcome).await?;
     }
 
+    let asset_version = Arc::new(routes::static_assets::assets_fingerprint());
+
     Ok(AppState {
         pool,
         config: Arc::new(config.clone()),
         engine,
+        upload_http_client,
         admin_password_hash: Arc::new(admin_password_hash),
         recompile_status: Arc::new(RwLock::new(RecompileStatus::default())),
+        site_cache: Arc::new(RwLock::new(None)),
+        login_limiter: Arc::new(Mutex::new(auth::LoginRateLimiter::new())),
+        recompile_generation: Arc::new(AtomicU64::new(0)),
+        asset_version,
     })
 }
 
@@ -162,7 +219,7 @@ fn main() {
 
 == Callouts & Components
 
-#callout(title: "Single Source of Truth", kind: "info")[
+#callout(title: "Single Source of Truth", kind: "note")[
   Edit your global template in `/admin` to restyle both the HTML output and the exported PDF.
 ]
 

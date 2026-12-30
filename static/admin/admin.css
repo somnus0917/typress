@@ -873,6 +873,15 @@
   color: #ffffff;
 }
 
+.toast.is-warning {
+  background: #b45309;
+  color: #ffffff;
+}
+
+[hidden] {
+  display: none !important;
+}
+
 /* Empty helper */
 .empty-row {
   text-align: center;
