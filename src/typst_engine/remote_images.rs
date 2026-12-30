@@ -451,6 +451,19 @@ async fn fetch_with_ssrf_guard(
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_ascii_lowercase());
 
+        if let Some(ref ct) = content_type {
+            let mime = ct.split(';').next().unwrap_or("").trim();
+            // Reject obvious non-image responses (e.g. Cloudflare Pages SPA HTML fallback)
+            // before buffering the response body.
+            if !mime.is_empty()
+                && !mime.starts_with("image/")
+                && mime != "application/octet-stream"
+                && mime != "binary/octet-stream"
+            {
+                return Err(format!("non-image Content-Type `{mime}`"));
+            }
+        }
+
         let mut buf = Vec::new();
         while let Some(chunk) = resp
             .chunk()
@@ -467,8 +480,8 @@ async fn fetch_with_ssrf_guard(
             return Err("empty image response".to_string());
         }
 
-        let ext = detect_image_extension(&buf, content_type.as_deref(), &current_url)
-            .ok_or_else(|| "unsupported or unrecognized image format".to_string())?;
+        let ext = detect_image_magic(&buf)
+            .ok_or_else(|| "response bytes are not a valid supported image (PNG/JPEG/GIF/WebP/SVG)".to_string())?;
 
         return Ok((ext.to_string(), buf));
     }
@@ -476,12 +489,12 @@ async fn fetch_with_ssrf_guard(
     Err("redirect limit exceeded".to_string())
 }
 
-fn detect_image_extension(
-    bytes: &[u8],
-    content_type: Option<&str>,
-    url: &Url,
-) -> Option<&'static str> {
-    // 1. Magic bytes detection
+/// Strictly detect a supported image format solely from the response's magic bytes.
+///
+/// Never trusts URL path extensions or `Content-Type` headers alone, so SPA HTML
+/// fallbacks or error pages returned with `200 OK` on `.png`/`.jpg` URLs are rejected
+/// and degrade gracefully to the PDF placeholder box.
+pub fn detect_image_magic(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some("png");
     }
@@ -494,41 +507,52 @@ fn detect_image_extension(
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some("webp");
     }
-    let trimmed = bytes
+
+    // SVG: strip optional UTF-8 BOM and leading ASCII whitespace, inspect prefix.
+    let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let trimmed: Vec<u8> = stripped
         .iter()
         .copied()
         .skip_while(|b| b.is_ascii_whitespace())
-        .take(64)
-        .collect::<Vec<_>>();
+        .take(1024)
+        .collect();
     if let Ok(head) = std::str::from_utf8(&trimmed) {
         let lower = head.to_ascii_lowercase();
-        if lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg")) {
+        if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
+            return None;
+        }
+        if is_svg_tag_start(&lower)
+            || ((lower.starts_with("<?xml")
+                || lower.starts_with("<!--")
+                || lower.starts_with("<!doctype svg"))
+                && contains_svg_tag(&lower))
+        {
             return Some("svg");
         }
     }
 
-    // 2. Content-Type header fallback
-    if let Some(ct) = content_type {
-        let mime = ct.split(';').next().unwrap_or("").trim();
-        match mime {
-            "image/png" => return Some("png"),
-            "image/jpeg" | "image/jpg" => return Some("jpg"),
-            "image/gif" => return Some("gif"),
-            "image/webp" => return Some("webp"),
-            "image/svg+xml" => return Some("svg"),
-            _ => {}
-        }
-    }
-
-    // 3. URL path extension fallback
-    let path_lower = url.path().to_ascii_lowercase();
-    for ext in KNOWN_IMAGE_EXTS {
-        if path_lower.ends_with(&format!(".{ext}")) {
-            return Some(if *ext == "jpeg" { "jpg" } else { ext });
-        }
-    }
-
     None
+}
+
+fn is_svg_tag_start(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("<svg") else {
+        return false;
+    };
+    rest.as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+}
+
+fn contains_svg_tag(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(idx) = rest.find("<svg") {
+        let after = &rest[idx..];
+        if is_svg_tag_start(after) {
+            return true;
+        }
+        rest = &rest[idx + 4..];
+    }
+    false
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -543,9 +567,18 @@ fn load_from_cache(dir: &Path, hash: &str) -> Option<(String, Vec<u8>)> {
         if path.is_file() {
             if let Ok(data) = fs::read(&path) {
                 if !data.is_empty() && data.len() <= MAX_IMAGE_BYTES {
-                    // Best-effort touch mtime so LRU retains recently used images.
-                    touch_file_mtime(&path);
-                    return Some(((*ext).to_string(), data));
+                    if let Some(detected_ext) = detect_image_magic(&data) {
+                        // Best-effort touch mtime so LRU retains recently used images.
+                        touch_file_mtime(&path);
+                        return Some((detected_ext.to_string(), data));
+                    } else {
+                        // Self-heal: remove corrupted or non-image cached entries (e.g. cached HTML).
+                        tracing::warn!(
+                            path = %path.display(),
+                            "removing invalid non-image file from img-cache"
+                        );
+                        let _ = fs::remove_file(&path);
+                    }
                 }
             }
         }
@@ -764,5 +797,45 @@ mod tests {
         assert!(!p1.exists(), "oldest file should be evicted");
         assert!(!p2.exists(), "second oldest file should be evicted");
         assert!(p3.exists(), "newest file should remain");
+    }
+
+    #[test]
+    fn test_detect_image_magic_rejects_html_and_accepts_real_images() {
+        // Cloudflare Pages SPA HTML fallback must be rejected even if URL ended in .png
+        assert_eq!(
+            detect_image_magic(b"<!doctype html><html><body><svg></svg></body></html>"),
+            None
+        );
+        assert_eq!(detect_image_magic(b"<html><body>Not Found</body></html>"), None);
+        assert_eq!(detect_image_magic(b"{\"error\":\"not found\"}"), None);
+        assert_eq!(detect_image_magic(b""), None);
+
+        // Real image magic bytes
+        assert_eq!(detect_image_magic(b"\x89PNG\r\n\x1a\n\x00\x00"), Some("png"));
+        assert_eq!(detect_image_magic(b"\xff\xd8\xff\xe0JFIF"), Some("jpg"));
+        assert_eq!(detect_image_magic(b"GIF89a..."), Some("gif"));
+        assert_eq!(detect_image_magic(b"RIFF\x24\x00\x00\x00WEBPVP8 "), Some("webp"));
+        assert_eq!(
+            detect_image_magic(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
+            Some("svg")
+        );
+        assert_eq!(
+            detect_image_magic(b"<?xml version=\"1.0\"?>\n<svg viewBox=\"0 0 10 10\"></svg>"),
+            Some("svg")
+        );
+    }
+
+    #[test]
+    fn test_load_from_cache_purges_invalid_cached_html() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = sha256_hex("https://img.saulchen.com/file/missing.png");
+        let poisoned = dir.path().join(format!("{hash}.png"));
+        fs::write(&poisoned, b"<!doctype html><html>SPA fallback</html>").unwrap();
+
+        assert!(load_from_cache(dir.path(), &hash).is_none());
+        assert!(
+            !poisoned.exists(),
+            "poisoned non-image cache entry must be purged on read"
+        );
     }
 }
