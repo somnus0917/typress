@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="container narrow-container">
+  <header class="page-header">
+    <div class="post-breadcrumb">
+      <a href="/tags">← 全部标签</a>
+    </div>
+    <h1 class="page-title"># {{ tag_name }}</h1>
+    <p class="page-subtitle">该标签下的已发布文章。</p>
+  </header>
+
+  {% if posts.is_empty() %}
+  <div class="empty-state">
+    <p class="empty-state-title">此标签下暂无文章</p>
+    <p class="empty-state-desc"><a href="/">返回首页</a>浏览其他内容。</p>
+  </div>
+  {% else %}
+  <div class="post-list">
+    {% for post in posts %}
+    <article class="post-card">
+      <div class="post-card-meta">
+        <time class="post-card-date">{{ post.published_at_display }}</time>
+        {% if !post.tags.is_empty() %}
+        <span class="meta-dot" aria-hidden="true">·</span>
+        <div class="post-card-tags">
+          {% for tag in post.tags %}
+          <a class="tag-chip tag-chip-sm{% if tag.slug == tag_slug %} is-current{% endif %}" href="/tags/{{ tag.slug }}">{{ tag.name }}</a>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </div>
+      <h2 class="post-card-title">
+        <a href="/posts/{{ post.slug }}">{{ post.title }}</a>
+      </h2>
+      {% if !post.summary.is_empty() %}
+      <p class="post-card-summary">{{ post.summary }}</p>
+      {% endif %}
+      <a class="post-card-readmore" href="/posts/{{ post.slug }}">阅读全文 →</a>
+    </article>
+    {% endfor %}
+  </div>
+
+  {% if total_pages > 1 %}
+  <nav class="pagination" aria-label="分页导航">
+    {% if has_prev %}
+    <a class="pagination-btn" href="/tags/{{ tag_slug }}?page={{ prev_page }}" rel="prev">← 上一页</a>
+    {% else %}
+    <span class="pagination-btn is-disabled" aria-disabled="true">← 上一页</span>
+    {% endif %}
+
+    <span class="pagination-info">第 {{ page }} / {{ total_pages }} 页</span>
+
+    {% if has_next %}
+    <a class="pagination-btn" href="/tags/{{ tag_slug }}?page={{ next_page }}" rel="next">下一页 →</a>
+    {% else %}
+    <span class="pagination-btn is-disabled" aria-disabled="true">下一页 →</span>
+    {% endif %}
+  </nav>
+  {% endif %}
+  {% endif %}
+</div>
+{% endblock %}

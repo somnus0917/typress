@@ -1,0 +1,45 @@
+[package]
+name = "typress"
+version = "0.1.0"
+edition = "2021"
+description = "Self-hosted dynamic blog and personal publishing service powered by Rust and embedded Typst 0.15.1"
+
+[dependencies]
+axum = { version = "0.8", features = ["multipart"] }
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "compression-gzip", "limit"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate"] }
+askama = "0.13"
+rust-embed = "8"
+mime_guess = "2"
+
+typst = "=0.15.1"
+typst-html = "=0.15.1"
+typst-pdf = "=0.15.1"
+typst-kit = { version = "=0.15.1", default-features = false, features = ["embedded-fonts", "scan-fonts", "system-packages", "datetime"] }
+
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"] }
+
+argon2 = "0.5"
+rand = "0.8"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+url = "2"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+dotenvy = "0.15"
+parking_lot = "0.12"
+
+[dev-dependencies]
+tempfile = "3"
+http-body-util = "0.1"

@@ -1,0 +1,10 @@
+/* Default custom CSS for TyPress reader site.
+ * You can override typography, colors, spacing, or Typst element styles
+ * directly in the Admin -> Global Template editor.
+ */
+
+/* Example: subtle serif polish for article titles
+.post-title {
+  letter-spacing: -0.025em;
+}
+*/

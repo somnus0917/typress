@@ -1,0 +1,768 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
+
+use regex::Regex;
+use sha2::{Digest, Sha256};
+use typst::foundations::Bytes;
+use url::Url;
+
+/// Maximum number of unique remote images fetched for a single PDF compilation.
+pub const MAX_REMOTE_IMAGES: usize = 30;
+
+/// Maximum allowed size of a single remote image (10 MiB).
+pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Per-request HTTP timeout for fetching remote images (5 seconds).
+pub const FETCH_TIMEOUT_SECS: u64 = 5;
+
+/// Maximum total size of the on-disk remote image cache before LRU eviction (200 MiB).
+pub const IMG_CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Target total size after LRU eviction (100 MiB).
+pub const IMG_CACHE_TARGET_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Maximum redirect hops allowed (each target is re-validated against SSRF rules).
+const MAX_REDIRECTS: usize = 3;
+
+const KNOWN_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg"];
+
+/// Result of fetching remote images for a PDF compilation.
+#[derive(Debug, Clone)]
+pub struct FetchedRemoteImages {
+    /// Serialized JSON object mapping original `https://...` URL -> `"/_remote/<sha256>.<ext>"`.
+    pub manifest_json: String,
+    /// Map of `"/_remote/<sha256>.<ext>"` -> image bytes ready to mount into `BlogWorld`.
+    pub files: HashMap<String, Bytes>,
+}
+
+impl FetchedRemoteImages {
+    pub fn empty() -> Self {
+        Self {
+            manifest_json: "{}".to_string(),
+            files: HashMap::new(),
+        }
+    }
+}
+
+/// Parse a comma/newline/semicolon-separated allowlist string into normalized host patterns.
+pub fn parse_allowed_hosts(raw: &str) -> Vec<String> {
+    raw.split([',', ';', '\n', '\r'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
+}
+
+/// Extract unique `https://` URLs referenced by `#pic("https://...", ...)` in `source_typ`,
+/// preserving order of first appearance and capped at [`MAX_REMOTE_IMAGES`] (30).
+pub fn extract_pic_urls(source_typ: &str) -> Vec<String> {
+    static PIC_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PIC_RE.get_or_init(|| {
+        Regex::new(r#"(?s)#pic\s*\(\s*"(https://[^"\s\r\n]+)""#)
+            .expect("valid pic url regex")
+    });
+
+    let mut seen = HashSet::new();
+    let mut urls = Vec::new();
+
+    for caps in re.captures_iter(source_typ) {
+        if urls.len() >= MAX_REMOTE_IMAGES {
+            break;
+        }
+        let raw_url = &caps[1];
+        if let Ok(parsed) = Url::parse(raw_url) {
+            if parsed.scheme().eq_ignore_ascii_case("https") && parsed.host_str().is_some() {
+                let candidate = raw_url.to_string();
+                if seen.insert(candidate.clone()) {
+                    urls.push(candidate);
+                }
+            }
+        }
+    }
+
+    urls
+}
+
+/// Check whether `host` matches at least one pattern in `allowed_hosts`.
+///
+/// Supported patterns:
+/// - Exact domain & its subdomains: `"img.saulchen.com"` matches `"img.saulchen.com"` and
+///   `"cdn.img.saulchen.com"`, but NOT `"evilimg.saulchen.com"`.
+/// - Wildcard subdomain: `"*.saulchen.com"` matches `"img.saulchen.com"` and
+///   `"a.b.saulchen.com"`, but NOT bare `"saulchen.com"` or `"evilsaulchen.com"`.
+pub fn is_host_allowed(host: &str, allowed_hosts: &[String]) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+
+    for raw_pattern in allowed_hosts {
+        let pattern = raw_pattern
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if pattern.is_empty() || pattern == "*" || pattern == "*." {
+            continue;
+        }
+
+        if let Some(suffix) = pattern.strip_prefix("*.") {
+            if suffix.is_empty() {
+                continue;
+            }
+            if host.len() > suffix.len() + 1
+                && host.ends_with(suffix)
+                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+            {
+                return true;
+            }
+        } else {
+            if host == pattern {
+                return true;
+            }
+            if host.len() > pattern.len() + 1
+                && host.ends_with(&pattern)
+                && host.as_bytes()[host.len() - pattern.len() - 1] == b'.'
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Returns `true` if `ip` is private, loopback, link-local, CGNAT, multicast, unspecified,
+/// ULA, reserved, documentation, or an IPv4-mapped/compatible/NAT64 IPv6 wrapping a blocked IP.
+pub fn is_ip_blocked(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_ipv4_blocked(v4),
+        IpAddr::V6(v6) => is_ipv6_blocked(v6),
+    }
+}
+
+fn is_ipv4_blocked(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _d] = ip.octets();
+    // 0.0.0.0/8 ("This" network / unspecified)
+    if a == 0 {
+        return true;
+    }
+    // 10.0.0.0/8 (RFC1918 private)
+    if a == 10 {
+        return true;
+    }
+    // 100.64.0.0/10 (RFC6598 CGNAT / Shared Address Space)
+    if a == 100 && (64..=127).contains(&b) {
+        return true;
+    }
+    // 127.0.0.0/8 (Loopback)
+    if a == 127 {
+        return true;
+    }
+    // 169.254.0.0/16 (Link-local / cloud metadata 169.254.169.254)
+    if a == 169 && b == 254 {
+        return true;
+    }
+    // 172.16.0.0/12 (RFC1918 private)
+    if a == 172 && (16..=31).contains(&b) {
+        return true;
+    }
+    // 192.0.0.0/24 (IETF Protocol Assignments)
+    if a == 192 && b == 0 && c == 0 {
+        return true;
+    }
+    // 192.0.2.0/24 (TEST-NET-1)
+    if a == 192 && b == 0 && c == 2 {
+        return true;
+    }
+    // 192.168.0.0/16 (RFC1918 private)
+    if a == 192 && b == 168 {
+        return true;
+    }
+    // 198.18.0.0/15 (Benchmarking)
+    if a == 198 && (b == 18 || b == 19) {
+        return true;
+    }
+    // 198.51.100.0/24 (TEST-NET-2)
+    if a == 198 && b == 51 && c == 100 {
+        return true;
+    }
+    // 203.0.113.0/24 (TEST-NET-3)
+    if a == 203 && b == 0 && c == 113 {
+        return true;
+    }
+    // 224.0.0.0/4 (Multicast) and 240.0.0.0/4 (Reserved + Broadcast 255.255.255.255)
+    if a >= 224 {
+        return true;
+    }
+    false
+}
+
+fn is_ipv6_blocked(ip: Ipv6Addr) -> bool {
+    // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_ipv4_blocked(v4);
+    }
+
+    let segs = ip.segments();
+
+    // Unspecified (::) and Loopback (::1)
+    if ip.is_unspecified() || ip.is_loopback() {
+        return true;
+    }
+
+    // Deprecated IPv4-compatible IPv6 (::a.b.c.d)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_ipv4_blocked(v4);
+    }
+
+    // NAT64 well-known prefix (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    if segs[0] == 0x0064 && segs[1] == 0xff9b {
+        return true;
+    }
+
+    // Discard-only (100::/64)
+    if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
+        return true;
+    }
+
+    // Multicast (ff00::/8)
+    if ip.is_multicast() {
+        return true;
+    }
+
+    // Unique Local Addresses / ULA (fc00::/7)
+    if (segs[0] & 0xfe00) == 0xfc00 {
+        return true;
+    }
+
+    // Link-local (fe80::/10)
+    if (segs[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+
+    // Deprecated site-local (fec0::/10)
+    if (segs[0] & 0xffc0) == 0xfec0 {
+        return true;
+    }
+
+    // Documentation (2001:db8::/32)
+    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+        return true;
+    }
+
+    // 6to4 (2002::/16) wrapping embedded IPv4
+    if segs[0] == 0x2002 {
+        let v4 = Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            (segs[1] & 0xff) as u8,
+            (segs[2] >> 8) as u8,
+            (segs[2] & 0xff) as u8,
+        );
+        if is_ipv4_blocked(v4) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Fetch and cache all allowed remote `#pic(...)` images referenced in `source_typ`.
+///
+/// Any blocked or failed URL is logged and skipped so PDF rendering gracefully degrades
+/// to the placeholder box defined in `default_global.typ`.
+pub async fn fetch_remote_images(
+    source_typ: &str,
+    allowed_hosts: &[String],
+    img_cache_dir: &Path,
+) -> FetchedRemoteImages {
+    let urls = extract_pic_urls(source_typ);
+    if urls.is_empty() {
+        return FetchedRemoteImages::empty();
+    }
+
+    if let Err(err) = fs::create_dir_all(img_cache_dir) {
+        tracing::warn!(error = %err, dir = %img_cache_dir.display(), "failed to create img cache dir");
+        return FetchedRemoteImages::empty();
+    }
+
+    let mut manifest: HashMap<String, String> = HashMap::new();
+    let mut files: HashMap<String, Bytes> = HashMap::new();
+
+    for url in urls {
+        match fetch_or_load_cached(&url, allowed_hosts, img_cache_dir).await {
+            Ok((vpath, bytes)) => {
+                manifest.insert(url, vpath.clone());
+                files.insert(vpath, bytes);
+            }
+            Err(reason) => {
+                tracing::warn!(url = %url, reason = %reason, "skipping remote image for PDF");
+            }
+        }
+    }
+
+    let manifest_json = serde_json::to_string(&manifest).unwrap_or_else(|_| "{}".to_string());
+    FetchedRemoteImages {
+        manifest_json,
+        files,
+    }
+}
+
+async fn fetch_or_load_cached(
+    raw_url: &str,
+    allowed_hosts: &[String],
+    img_cache_dir: &Path,
+) -> Result<(String, Bytes), String> {
+    let parsed = validate_url_basic(raw_url, allowed_hosts)?;
+    let hash = sha256_hex(raw_url);
+
+    // 1. Check disk cache first (still after enforcing current host allowlist!).
+    if let Some((ext, data)) = load_from_cache(img_cache_dir, &hash) {
+        let vpath = format!("/_remote/{hash}.{ext}");
+        return Ok((vpath, Bytes::new(data)));
+    }
+
+    // 2. Fetch over HTTPS with SSRF validation (DNS resolution + IP block + redirect validation).
+    let (ext, data) = fetch_with_ssrf_guard(parsed, allowed_hosts).await?;
+
+    // 3. Persist to disk cache and enforce LRU eviction.
+    if let Err(err) = save_to_cache(img_cache_dir, &hash, &ext, &data) {
+        tracing::warn!(error = %err, "failed to persist remote image to cache");
+    } else {
+        evict_cache_if_needed(img_cache_dir, IMG_CACHE_MAX_BYTES, IMG_CACHE_TARGET_BYTES);
+    }
+
+    let vpath = format!("/_remote/{hash}.{ext}");
+    Ok((vpath, Bytes::new(data)))
+}
+
+fn validate_url_basic(raw_url: &str, allowed_hosts: &[String]) -> Result<Url, String> {
+    let url = Url::parse(raw_url).map_err(|e| format!("invalid url: {e}"))?;
+    if !url.scheme().eq_ignore_ascii_case("https") {
+        return Err("only https:// URLs are allowed".to_string());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL missing host".to_string())?;
+
+    // Reject IP literals targeting blocked ranges immediately.
+    if let Ok(ip) = host.trim_matches(&['[', ']'][..]).parse::<IpAddr>() {
+        if is_ip_blocked(ip) {
+            return Err(format!("blocked IP literal: {ip}"));
+        }
+    }
+
+    if !is_host_allowed(host, allowed_hosts) {
+        return Err(format!("host `{host}` is not in pdf_allowed_image_hosts"));
+    }
+
+    Ok(url)
+}
+
+async fn resolve_and_validate_host(url: &Url) -> Result<(String, SocketAddr), String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL missing host".to_string())?
+        .to_string();
+    let port = url.port_or_known_default().unwrap_or(443);
+
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| format!("DNS resolution failed for `{host}`: {e}"))?
+        .collect();
+
+    if addrs.is_empty() {
+        return Err(format!("DNS returned no addresses for `{host}`"));
+    }
+
+    for addr in &addrs {
+        if is_ip_blocked(addr.ip()) {
+            return Err(format!(
+                "DNS resolved `{host}` to blocked IP address {}",
+                addr.ip()
+            ));
+        }
+    }
+
+    Ok((host, addrs[0]))
+}
+
+async fn fetch_with_ssrf_guard(
+    mut current_url: Url,
+    allowed_hosts: &[String],
+) -> Result<(String, Vec<u8>), String> {
+    for hop in 0..=MAX_REDIRECTS {
+        let (host, validated_addr) = resolve_and_validate_host(&current_url).await?;
+
+        // Build a pinned client that connects ONLY to the validated IP (prevents DNS rebinding)
+        // and disables automatic redirects so every redirect hop is re-validated.
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
+            .resolve(&host, validated_addr)
+            .user_agent("TyPress/0.1")
+            .build()
+            .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+
+        let mut resp = client
+            .get(current_url.clone())
+            .send()
+            .await
+            .map_err(|e| format!("HTTP request failed: {e}"))?;
+
+        if resp.status().is_redirection() {
+            if hop == MAX_REDIRECTS {
+                return Err("too many redirects".to_string());
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "redirect missing Location header".to_string())?;
+            let next = current_url
+                .join(loc)
+                .map_err(|e| format!("invalid redirect URL: {e}"))?;
+            current_url = validate_url_basic(next.as_str(), allowed_hosts)?;
+            continue;
+        }
+
+        if !resp.status().is_success() {
+            return Err(format!("HTTP status {}", resp.status()));
+        }
+
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_IMAGE_BYTES {
+                return Err(format!("image exceeds max size ({len} > {MAX_IMAGE_BYTES})"));
+            }
+        }
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_ascii_lowercase());
+
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("error reading response body: {e}"))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                return Err(format!("image exceeded {MAX_IMAGE_BYTES} byte limit"));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        if buf.is_empty() {
+            return Err("empty image response".to_string());
+        }
+
+        let ext = detect_image_extension(&buf, content_type.as_deref(), &current_url)
+            .ok_or_else(|| "unsupported or unrecognized image format".to_string())?;
+
+        return Ok((ext.to_string(), buf));
+    }
+
+    Err("redirect limit exceeded".to_string())
+}
+
+fn detect_image_extension(
+    bytes: &[u8],
+    content_type: Option<&str>,
+    url: &Url,
+) -> Option<&'static str> {
+    // 1. Magic bytes detection
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return Some("jpg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    let trimmed = bytes
+        .iter()
+        .copied()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take(64)
+        .collect::<Vec<_>>();
+    if let Ok(head) = std::str::from_utf8(&trimmed) {
+        let lower = head.to_ascii_lowercase();
+        if lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg")) {
+            return Some("svg");
+        }
+    }
+
+    // 2. Content-Type header fallback
+    if let Some(ct) = content_type {
+        let mime = ct.split(';').next().unwrap_or("").trim();
+        match mime {
+            "image/png" => return Some("png"),
+            "image/jpeg" | "image/jpg" => return Some("jpg"),
+            "image/gif" => return Some("gif"),
+            "image/webp" => return Some("webp"),
+            "image/svg+xml" => return Some("svg"),
+            _ => {}
+        }
+    }
+
+    // 3. URL path extension fallback
+    let path_lower = url.path().to_ascii_lowercase();
+    for ext in KNOWN_IMAGE_EXTS {
+        if path_lower.ends_with(&format!(".{ext}")) {
+            return Some(if *ext == "jpeg" { "jpg" } else { ext });
+        }
+    }
+
+    None
+}
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn load_from_cache(dir: &Path, hash: &str) -> Option<(String, Vec<u8>)> {
+    for ext in KNOWN_IMAGE_EXTS {
+        let path = dir.join(format!("{hash}.{ext}"));
+        if path.is_file() {
+            if let Ok(data) = fs::read(&path) {
+                if !data.is_empty() && data.len() <= MAX_IMAGE_BYTES {
+                    // Best-effort touch mtime so LRU retains recently used images.
+                    touch_file_mtime(&path);
+                    return Some(((*ext).to_string(), data));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn touch_file_mtime(path: &Path) {
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+fn save_to_cache(dir: &Path, hash: &str, ext: &str, data: &[u8]) -> std::io::Result<()> {
+    let final_path = dir.join(format!("{hash}.{ext}"));
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = dir.join(format!("{hash}.{ext}.tmp.{nanos}"));
+    fs::write(&tmp_path, data)?;
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        // On Windows, rename fails if target already exists; overwrite fallback.
+        if final_path.exists() {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Evict least-recently-modified cached image files when total cache size exceeds `max_bytes`,
+/// reducing total size down to `target_bytes`.
+pub fn evict_cache_if_needed(dir: &Path, max_bytes: u64, target_bytes: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total = total.saturating_add(len);
+        files.push((path, len, modified));
+    }
+
+    if total <= max_bytes {
+        return;
+    }
+
+    // Oldest modified first (LRU eviction).
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+
+    for (path, len, _) in files {
+        if total <= target_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_pic_urls_dedup_and_https_only() {
+        let src = r#"
+= Demo
+#pic("https://img.saulchen.com/file/a.png", alt: "A")
+#pic("http://img.saulchen.com/file/insecure.png")
+#pic("https://img.saulchen.com/file/a.png", caption: [dup])
+#pic(
+  "https://img.saulchen.com/file/b.webp",
+  width: 80%,
+)
+#pic("file:///etc/passwd")
+"#;
+        let urls = extract_pic_urls(src);
+        assert_eq!(
+            urls,
+            vec![
+                "https://img.saulchen.com/file/a.png".to_string(),
+                "https://img.saulchen.com/file/b.webp".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extract_pic_urls_caps_at_max() {
+        let mut src = String::new();
+        for i in 0..45 {
+            src.push_str(&format!("#pic(\"https://img.saulchen.com/file/{i}.png\")\n"));
+        }
+        let urls = extract_pic_urls(&src);
+        assert_eq!(urls.len(), MAX_REMOTE_IMAGES);
+        assert_eq!(urls[0], "https://img.saulchen.com/file/0.png");
+        assert_eq!(urls[29], "https://img.saulchen.com/file/29.png");
+    }
+
+    #[test]
+    fn test_host_allowlist_matching() {
+        let allowed = parse_allowed_hosts("img.saulchen.com, *.example.org");
+        // Exact match
+        assert!(is_host_allowed("img.saulchen.com", &allowed));
+        assert!(is_host_allowed("IMG.SAULCHEN.COM.", &allowed));
+        // Subdomain match on exact entry
+        assert!(is_host_allowed("cdn.img.saulchen.com", &allowed));
+        // Prefix spoof must fail
+        assert!(!is_host_allowed("evilimg.saulchen.com", &allowed));
+        assert!(!is_host_allowed("saulchen.com", &allowed));
+        // Wildcard entry
+        assert!(is_host_allowed("assets.example.org", &allowed));
+        assert!(is_host_allowed("a.b.example.org", &allowed));
+        assert!(!is_host_allowed("example.org", &allowed));
+        assert!(!is_host_allowed("badexample.org", &allowed));
+        // Reject bare wildcard
+        let bad_allowed = parse_allowed_hosts("*, *.");
+        assert!(!is_host_allowed("img.saulchen.com", &bad_allowed));
+    }
+
+    #[test]
+    fn test_ssrf_ip_blocking() {
+        // Blocked IPv4 ranges
+        let blocked_v4 = [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "10.255.255.254",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "127.0.1.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+        ];
+        for s in blocked_v4 {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(is_ip_blocked(ip), "expected {s} to be blocked");
+        }
+
+        // Public IPv4 allowed
+        let public_v4 = ["1.1.1.1", "8.8.8.8", "104.21.10.5", "172.32.0.1", "100.63.255.255"];
+        for s in public_v4 {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(!is_ip_blocked(ip), "expected {s} to be allowed");
+        }
+
+        // Blocked IPv6 ranges (including ULA, link-local, loopback, IPv4-mapped)
+        let blocked_v6 = [
+            "::",
+            "::1",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:192.168.0.1",
+            "::ffff:100.64.0.1",
+            "64:ff9b::1.1.1.1",
+            "2001:db8::1",
+        ];
+        for s in blocked_v6 {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(is_ip_blocked(ip), "expected {s} to be blocked");
+        }
+
+        // Public IPv6 allowed (including IPv4-mapped public IP)
+        let public_v6 = ["2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:1.1.1.1"];
+        for s in public_v6 {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(!is_ip_blocked(ip), "expected {s} to be allowed");
+        }
+    }
+
+    #[test]
+    fn test_lru_cache_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("a.png");
+        let p2 = dir.path().join("b.png");
+        let p3 = dir.path().join("c.png");
+
+        fs::write(&p1, vec![1u8; 60]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&p2, vec![2u8; 60]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&p3, vec![3u8; 60]).unwrap();
+
+        // Total = 180 > max 150 -> evict oldest until <= 100 (should remove p1 & p2, keep p3)
+        evict_cache_if_needed(dir.path(), 150, 100);
+
+        assert!(!p1.exists(), "oldest file should be evicted");
+        assert!(!p2.exists(), "second oldest file should be evicted");
+        assert!(p3.exists(), "newest file should remain");
+    }
+}

@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="container home-layout">
+  <section class="home-primary" aria-label="文章列表">
+    <header class="home-hero">
+      <h1 class="home-hero-title">{{ site_title }}</h1>
+      {% if !site_subtitle.is_empty() %}
+      <p class="home-hero-subtitle">{{ site_subtitle }}</p>
+      {% endif %}
+    </header>
+
+    {% if posts.is_empty() %}
+    <div class="empty-state">
+      <p class="empty-state-title">暂无已发布文章</p>
+      <p class="empty-state-desc">登录 <a href="/admin">管理后台</a> 撰写并发布第一篇 Typst 文章。</p>
+    </div>
+    {% else %}
+    <div class="post-list">
+      {% for post in posts %}
+      <article class="post-card">
+        <div class="post-card-meta">
+          <time class="post-card-date">{{ post.published_at_display }}</time>
+          {% if !post.tags.is_empty() %}
+          <span class="meta-dot" aria-hidden="true">·</span>
+          <div class="post-card-tags">
+            {% for tag in post.tags %}
+            <a class="tag-chip tag-chip-sm" href="/tags/{{ tag.slug }}">{{ tag.name }}</a>
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
+        <h2 class="post-card-title">
+          <a href="/posts/{{ post.slug }}">{{ post.title }}</a>
+        </h2>
+        {% if !post.summary.is_empty() %}
+        <p class="post-card-summary">{{ post.summary }}</p>
+        {% endif %}
+        <a class="post-card-readmore" href="/posts/{{ post.slug }}">阅读全文 →</a>
+      </article>
+      {% endfor %}
+    </div>
+
+    {% if total_pages > 1 %}
+    <nav class="pagination" aria-label="分页导航">
+      {% if has_prev %}
+      <a class="pagination-btn" href="/?page={{ prev_page }}" rel="prev">← 上一页</a>
+      {% else %}
+      <span class="pagination-btn is-disabled" aria-disabled="true">← 上一页</span>
+      {% endif %}
+
+      <span class="pagination-info">第 {{ page }} / {{ total_pages }} 页</span>
+
+      {% if has_next %}
+      <a class="pagination-btn" href="/?page={{ next_page }}" rel="next">下一页 →</a>
+      {% else %}
+      <span class="pagination-btn is-disabled" aria-disabled="true">下一页 →</span>
+      {% endif %}
+    </nav>
+    {% endif %}
+    {% endif %}
+  </section>
+
+  <aside class="home-sidebar" aria-label="标签侧栏">
+    <div class="sidebar-card">
+      <div class="sidebar-card-header">
+        <h2 class="sidebar-title">标签</h2>
+        <a class="sidebar-more" href="/tags">全部 →</a>
+      </div>
+      {% if tags.is_empty() %}
+      <p class="sidebar-empty">暂无标签</p>
+      {% else %}
+      <ul class="sidebar-tag-list">
+        {% for tag in tags %}
+        <li>
+          <a class="sidebar-tag-item" href="/tags/{{ tag.slug }}">
+            <span class="sidebar-tag-name">{{ tag.name }}</span>
+            <span class="sidebar-tag-count">{{ tag.post_count }}</span>
+          </a>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+  </aside>
+</div>
+{% endblock %}

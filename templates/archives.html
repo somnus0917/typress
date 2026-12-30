@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="container narrow-container">
+  <header class="page-header">
+    <h1 class="page-title">归档</h1>
+    <p class="page-subtitle">按年月整理的已发布文章时间线。</p>
+  </header>
+
+  {% if groups.is_empty() %}
+  <div class="empty-state">
+    <p class="empty-state-title">暂无归档记录</p>
+    <p class="empty-state-desc">发布文章后将自动出现在这里。</p>
+  </div>
+  {% else %}
+  <div class="archive-years">
+    {% for group in groups %}
+    <section class="archive-year">
+      <h2 class="archive-year-heading">{{ group.year }}</h2>
+      {% for month in group.months %}
+      <div class="archive-month">
+        <h3 class="archive-month-heading">{{ month.month }}</h3>
+        <ul class="archive-list">
+          {% for post in month.posts %}
+          <li class="archive-item">
+            <time class="archive-date">{{ post.date_display }}</time>
+            <a class="archive-link" href="/posts/{{ post.slug }}">{{ post.title }}</a>
+          </li>
+          {% endfor %}
+        </ul>
+      </div>
+      {% endfor %}
+    </section>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

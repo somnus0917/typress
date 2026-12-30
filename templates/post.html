@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="container post-layout{% if toc.is_empty() %} no-toc{% endif %}">
+  <article class="post-article">
+    <header class="post-header">
+      <div class="post-breadcrumb">
+        <a href="/">← 返回文章列表</a>
+      </div>
+      <h1 class="post-title">{{ post_title }}</h1>
+      {% if !post_summary.is_empty() %}
+      <p class="post-lead">{{ post_summary }}</p>
+      {% endif %}
+      <div class="post-meta-bar">
+        <div class="post-meta-dates">
+          <span>发布于 <time>{{ published_at_display }}</time></span>
+          {% if !updated_at_display.is_empty() && updated_at_display != published_at_display %}
+          <span class="meta-dot" aria-hidden="true">·</span>
+          <span>更新于 <time>{{ updated_at_display }}</time></span>
+          {% endif %}
+        </div>
+        {% if allow_pdf %}
+        <a class="pdf-button" href="/posts/{{ post_slug }}/pdf" target="_blank" rel="noopener">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+            <polyline points="14 2 14 8 20 8"></polyline>
+            <path d="M12 18v-6M9 15l3 3 3-3"></path>
+          </svg>
+          <span>下载 PDF</span>
+        </a>
+        {% endif %}
+      </div>
+      {% if !tags.is_empty() %}
+      <div class="post-tags">
+        {% for tag in tags %}
+        <a class="tag-chip" href="/tags/{{ tag.slug }}">{{ tag.name }}</a>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </header>
+
+    <div class="prose typ-content">
+      {{ rendered_html|safe }}
+    </div>
+
+    <footer class="post-footer">
+      <a class="post-footer-back" href="/">← 返回首页</a>
+      <a class="post-footer-archive" href="/archives">查看归档 →</a>
+    </footer>
+  </article>
+
+  {% if !toc.is_empty() %}
+  <aside class="toc-sidebar" aria-label="文章目录">
+    <nav class="toc-nav">
+      <div class="toc-heading">目录</div>
+      <ul class="toc-list">
+        {% for item in toc %}
+        <li class="toc-item toc-level-{{ item.level }}">
+          <a href="#{{ item.id }}">{{ item.text }}</a>
+        </li>
+        {% endfor %}
+      </ul>
+    </nav>
+  </aside>
+  {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    var links = Array.prototype.slice.call(document.querySelectorAll('.toc-list a'));
+    if (!links.length || !('IntersectionObserver' in window)) return;
+    var targets = links
+      .map(function (a) {
+        var id = decodeURIComponent((a.getAttribute('href') || '').slice(1));
+        return id ? document.getElementById(id) : null;
+      })
+      .filter(Boolean);
+    if (!targets.length) return;
+
+    var setActive = function (id) {
+      links.forEach(function (a) {
+        var match = decodeURIComponent((a.getAttribute('href') || '').slice(1)) === id;
+        a.classList.toggle('is-active', match);
+      });
+    };
+
+    var observer = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (entry.isIntersecting) {
+          setActive(entry.target.id);
+        }
+      });
+    }, { rootMargin: '-12% 0px -72% 0px', threshold: 0 });
+
+    targets.forEach(function (el) { observer.observe(el); });
+  })();
+</script>
+{% endblock %}

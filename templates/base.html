@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ page_title }} · {{ site_title }}</title>
+  <meta name="description" content="{{ site_subtitle }}">
+  <meta name="author" content="{{ author_name }}">
+  <link rel="alternate" type="application/rss+xml" title="{{ site_title }} RSS" href="/rss.xml">
+  <link rel="stylesheet" href="/static/css/blog.css">
+  <style id="typress-custom-css">{{ custom_css|safe }}</style>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('typress-theme');
+        var theme = saved === 'dark' || saved === 'light'
+          ? saved
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.setAttribute('data-theme', theme);
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="site-brand" href="/">
+        <span class="site-brand-mark" aria-hidden="true">T</span>
+        <span class="site-brand-text">
+          <span class="site-title">{{ site_title }}</span>
+        </span>
+      </a>
+      <nav class="site-nav" aria-label="主导航">
+        <a href="/" class="nav-link{% if active_nav == "home" %} is-active{% endif %}">文章</a>
+        <a href="/archives" class="nav-link{% if active_nav == "archives" %} is-active{% endif %}">归档</a>
+        <a href="/tags" class="nav-link{% if active_nav == "tags" %} is-active{% endif %}">标签</a>
+        <a href="/rss.xml" class="nav-link nav-link-subtle" title="RSS 订阅">RSS</a>
+        <button type="button" id="theme-toggle" class="theme-toggle" aria-label="切换浅色或深色主题" title="切换主题">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="site-main">
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <div class="footer-meta">
+        <span>© {{ author_name }}</span>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <span>{{ site_title }}</span>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <span class="footer-powered">Powered by Typst &amp; TyPress</span>
+      </div>
+      <div class="footer-links">
+        <a href="/archives">归档</a>
+        <a href="/tags">标签</a>
+        <a href="/rss.xml">RSS</a>
+        <a href="/admin">管理</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var btn = document.getElementById('theme-toggle');
+      if (!btn) return;
+      btn.addEventListener('click', function () {
+        var cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+        var next = cur === 'dark' ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', next);
+        try {
+          localStorage.setItem('typress-theme', next);
+        } catch (e) {}
+      });
+    })();
+  </script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

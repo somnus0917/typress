@@ -1,0 +1,181 @@
+pub mod auth;
+pub mod config;
+pub mod db;
+pub mod routes;
+pub mod typst_engine;
+pub mod uploader;
+
+use std::sync::Arc;
+
+use axum::Router;
+use chrono::Utc;
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+use tower_http::compression::CompressionLayer;
+use tower_http::trace::TraceLayer;
+
+use crate::config::Config;
+use crate::db::models::{NewPost, SiteSettings};
+use crate::db::queries;
+use crate::typst_engine::TypstEngine;
+use crate::uploader::UploaderConfig;
+
+pub const DEFAULT_GLOBAL_TEMPLATE: &str = include_str!("../templates/default_global.typ");
+pub const DEFAULT_CUSTOM_CSS: &str = include_str!("../templates/default_custom.css");
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RecompileFailure {
+    pub post_id: i64,
+    pub slug: String,
+    pub title: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RecompileStatus {
+    pub running: bool,
+    pub total: usize,
+    pub done: usize,
+    pub failed: Vec<RecompileFailure>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: SqlitePool,
+    pub config: Arc<Config>,
+    pub engine: TypstEngine,
+    pub admin_password_hash: Arc<String>,
+    pub recompile_status: Arc<RwLock<RecompileStatus>>,
+}
+
+pub fn build_app(state: AppState) -> Router {
+    Router::new()
+        .merge(routes::public::router())
+        .merge(routes::auth::router())
+        .merge(routes::admin::router(state.clone()))
+        .merge(routes::static_assets::router())
+        .fallback(routes::public::not_found_handler)
+        .layer(CompressionLayer::new())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+pub async fn bootstrap(config: &Config) -> anyhow::Result<AppState> {
+    config.ensure_dirs()?;
+
+    let pool = db::init_pool(&config.db_path()).await?;
+    let admin_password_hash = auth::resolve_admin_password_hash(&pool, config).await?;
+
+    let engine = TypstEngine::new(
+        config.pdf_cache_dir(),
+        config.img_cache_dir(),
+        config.packages_dir(),
+        config.max_concurrent_compiles,
+    )?;
+
+    // Idempotent seed: default template
+    let active_tpl =
+        queries::ensure_default_template(&pool, DEFAULT_GLOBAL_TEMPLATE, DEFAULT_CUSTOM_CSS)
+            .await?;
+
+    // Idempotent seed: default site settings + uploader config
+    let default_uploader = UploaderConfig::default_with_env(
+        &config.cf_imgbed_base_url,
+        config.cf_imgbed_auth_code.as_deref(),
+        config.cf_imgbed_api_token.as_deref(),
+    );
+    let uploader_json = serde_json::to_string(&default_uploader)?;
+    let default_host = url::Url::parse(&config.cf_imgbed_base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .unwrap_or_else(|| "img.saulchen.com".to_string());
+
+    let default_settings = SiteSettings {
+        pdf_allowed_image_hosts: default_host,
+        uploader_config: uploader_json,
+        ..SiteSettings::default()
+    };
+    queries::ensure_default_settings(&pool, &default_settings).await?;
+
+    // Idempotent seed: welcome sample post if database has no posts yet
+    if queries::count_posts(&pool).await? == 0 {
+        let source_typ = sample_welcome_post_source();
+        let compiled = engine.compile_html(source_typ, &active_tpl.typst_code).await;
+        if !compiled.ok {
+            tracing::warn!(
+                diagnostics = ?compiled.diagnostics,
+                "Welcome sample post compiled with diagnostics"
+            );
+        }
+        let toc_json = serde_json::to_string(&compiled.toc).unwrap_or_else(|_| "[]".to_string());
+        let content_hash = TypstEngine::compute_content_hash(source_typ, active_tpl.version);
+        let now = Utc::now().to_rfc3339();
+
+        let welcome = NewPost {
+            slug: "welcome-to-typress".to_string(),
+            title: "Welcome to TyPress".to_string(),
+            summary: "A quick tour of TyPress: native Typst HTML + MathML on the web, cached PDF exports, callouts, code blocks, and responsive images."
+                .to_string(),
+            source_typ: source_typ.to_string(),
+            rendered_html: compiled.html,
+            toc_json,
+            status: "published".to_string(),
+            allow_pdf: true,
+            template_version: active_tpl.version,
+            content_hash,
+            published_at: Some(now),
+            tags: vec!["welcome".to_string(), "typst".to_string()],
+        };
+        queries::create_post(&pool, &welcome).await?;
+    }
+
+    Ok(AppState {
+        pool,
+        config: Arc::new(config.clone()),
+        engine,
+        admin_password_hash: Arc::new(admin_password_hash),
+        recompile_status: Arc::new(RwLock::new(RecompileStatus::default())),
+    })
+}
+
+fn sample_welcome_post_source() -> &'static str {
+    r#"= Welcome to TyPress
+
+*TyPress* is a self-hosted publishing engine powered by Rust and embedded Typst. Every article compiles from a single `.typ` source into semantic HTML (with native MathML) for the web and a print-ready PDF for download.
+
+== Mathematics with Native MathML
+
+Inline expressions like $E = m c^2$ render directly via MathML—no client-side JavaScript required. Display equations work just as cleanly:
+
+$ integral_0^infinity e^(-x^2) dif x = sqrt(pi) / 2 $
+
+== Code Blocks
+
+```rust
+fn main() {
+    println!("Hello from TyPress!");
+}
+```
+
+== Callouts & Components
+
+#callout(title: "Single Source of Truth", kind: "info")[
+  Edit your global template in `/admin` to restyle both the HTML output and the exported PDF.
+]
+
+== External Images
+
+Images are referenced via HTTPS URLs rather than embedded as base64 in HTML:
+
+#pic("https://img.saulchen.com/placeholder.png", alt: "TyPress sample image", caption: "Sample #pic directive (replace with your uploaded image URL).")
+
+== What to Try Next
+
+- Sign in at `/admin` to create, preview, and publish posts.
+- Upload images directly from the editor with drag-and-drop or paste.
+- Append `/pdf` to this post URL to inspect the cached PDF export.
+"#
+}

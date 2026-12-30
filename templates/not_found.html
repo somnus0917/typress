@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="container narrow-container">
+  <section class="not-found-card" aria-labelledby="not-found-title">
+    <p class="not-found-code">404</p>
+    <h1 id="not-found-title" class="not-found-title">页面未找到</h1>
+    <p class="not-found-desc">你访问的文章或页面不存在，可能已被移动或尚未发布。</p>
+    <div class="not-found-actions">
+      <a class="btn-primary-link" href="/">返回首页</a>
+      <a class="btn-secondary-link" href="/archives">浏览归档</a>
+    </div>
+  </section>
+</div>
+{% endblock %}
