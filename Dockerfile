@@ -9,13 +9,29 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
+# Cache compiled Cargo dependencies in a dedicated layer
 COPY Cargo.toml Cargo.lock* ./
+RUN mkdir -p src \
+    && touch src/lib.rs \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && (cargo build --release --locked || cargo build --release) \
+    && cargo clean --release -p typress \
+    && rm -rf src \
+        target/release/deps/typress* \
+        target/release/deps/libtypress* \
+        target/release/typress* \
+        target/release/libtypress* \
+        target/release/.fingerprint/typress-* \
+        target/release/build/typress*
+
+# Build the real crate (reuses cached dependency layer above)
 COPY migrations ./migrations
 COPY templates ./templates
 COPY static ./static
 COPY src ./src
 
-RUN cargo build --release --locked || cargo build --release
+RUN touch src/lib.rs src/main.rs \
+    && (cargo build --release --locked || cargo build --release)
 
 # Stage 2: Minimal runtime image with CJK & emoji fonts for Typst PDF / SVG frames
 FROM debian:bookworm-slim
@@ -26,6 +42,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fontconfig \
     fonts-noto-cjk \
     fonts-noto-color-emoji \
+    sqlite3 \
     && fc-cache -fv \
     && rm -rf /var/lib/apt/lists/*
 
