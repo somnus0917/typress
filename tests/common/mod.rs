@@ -34,6 +34,10 @@ pub fn test_config(temp_dir: &TempDir) -> Config {
         cf_imgbed_auth_code: Some("super-secret-auth-code".to_string()),
         cf_imgbed_api_token: Some("super-secret-api-token".to_string()),
         trust_proxy_headers: true,
+        trusted_proxy_hops: 1,
+        compile_timeout_secs: 15,
+        compile_memory_limit_mb: 384,
+        compile_worker_exe: None,
     }
 }
 

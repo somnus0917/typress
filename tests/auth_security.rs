@@ -482,6 +482,10 @@ async fn test_change_password_rate_limit_returns_429() {
         cf_imgbed_auth_code: None,
         cf_imgbed_api_token: None,
         trust_proxy_headers: true,
+        trusted_proxy_hops: 1,
+        compile_timeout_secs: 15,
+        compile_memory_limit_mb: 384,
+        compile_worker_exe: None,
     };
     let state = bootstrap(&cfg).await.expect("bootstrap");
     queries::set_setting(
@@ -746,4 +750,247 @@ async fn test_per_session_csrf_token_and_same_origin_enforcement() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_rate_limit_blocks_forged_proxy_headers_and_xff_spoofing() {
+    // Part A: trust_proxy_headers = false ignores forged CF-Connecting-IP and X-Forwarded-For.
+    {
+        let dir = tempfile::tempdir().expect("create temp DATA_DIR");
+        let mut cfg = test_config(&dir);
+        cfg.trust_proxy_headers = false;
+        let state = bootstrap(&cfg).await.expect("bootstrap");
+        let app = build_app(state);
+        let peer: std::net::SocketAddr = "198.51.100.77:12345".parse().unwrap();
+
+        for attempt in 1..=10 {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/login")
+                .header(CONTENT_TYPE, "application/json")
+                .header("cf-connecting-ip", format!("203.0.113.{attempt}"))
+                .header("x-forwarded-for", format!("192.0.2.{attempt}"))
+                .body(Body::from(
+                    json!({ "username": TEST_ADMIN_USER, "password": "wrong-password" })
+                        .to_string(),
+                ))
+                .unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(peer));
+            let (st, _, _) = send_req(&app, req).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "attempt {attempt}");
+        }
+
+        let mut req_blocked = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/login")
+            .header(CONTENT_TYPE, "application/json")
+            .header("cf-connecting-ip", "203.0.113.250")
+            .header("x-forwarded-for", "192.0.2.250")
+            .body(Body::from(
+                json!({ "username": TEST_ADMIN_USER, "password": TEST_ADMIN_PASS }).to_string(),
+            ))
+            .unwrap();
+        req_blocked
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+        let (st, _, _) = send_req(&app, req_blocked).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    // Part B: trust_proxy_headers = true with trusted_proxy_hops = 1 walks XFF right-to-left.
+    {
+        let dir = tempfile::tempdir().expect("create temp DATA_DIR");
+        let mut cfg = test_config(&dir);
+        cfg.trust_proxy_headers = true;
+        cfg.trusted_proxy_hops = 1;
+        let state = bootstrap(&cfg).await.expect("bootstrap");
+        let app = build_app(state);
+
+        for attempt in 1..=10 {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/login")
+                .header(CONTENT_TYPE, "application/json")
+                .header(
+                    "x-forwarded-for",
+                    format!("192.0.2.{attempt}, 203.0.113.88"),
+                )
+                .body(Body::from(
+                    json!({ "username": TEST_ADMIN_USER, "password": "wrong-password" })
+                        .to_string(),
+                ))
+                .unwrap();
+            let (st, _, _) = send_req(&app, req).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "attempt {attempt}");
+        }
+
+        let req_blocked = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/login")
+            .header(CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", "192.0.2.250, 203.0.113.88")
+            .body(Body::from(
+                json!({ "username": TEST_ADMIN_USER, "password": TEST_ADMIN_PASS }).to_string(),
+            ))
+            .unwrap();
+        let (st, _, _) = send_req(&app, req_blocked).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+        // Distinct rightmost client IP still succeeds.
+        let req_other = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/login")
+            .header(CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", "192.0.2.250, 203.0.113.89")
+            .body(Body::from(
+                json!({ "username": TEST_ADMIN_USER, "password": TEST_ADMIN_PASS }).to_string(),
+            ))
+            .unwrap();
+        let (st, _, _) = send_req(&app, req_other).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn test_compile_worker_defends_against_memory_bomb_and_cpu_timeout() {
+    let dir = tempfile::tempdir().expect("create temp DATA_DIR");
+    let mut cfg = test_config(&dir);
+    cfg.compile_timeout_secs = 3;
+    cfg.compile_memory_limit_mb = 256;
+    cfg.compile_worker_exe = Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_typress")));
+
+    let state = bootstrap(&cfg).await.expect("bootstrap with worker exe");
+    let app = build_app(state);
+    let cookie = login_admin(&app).await;
+
+    // 1. Normal HTML preview succeeds via worker subprocess.
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/preview",
+            Some(&cookie),
+            true,
+            json!({ "title": "Normal", "source_typ": "= Hello Worker\n\n$E = m c^2$" }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["ok"], true, "normal HTML preview failed: {v}");
+
+    // 2. Normal PDF preview succeeds via worker subprocess.
+    let (st, _, pdf_bytes) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/preview/pdf",
+            Some(&cookie),
+            true,
+            json!({ "title": "Normal PDF", "source_typ": "= PDF Check\n\nOK." }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        pdf_bytes.starts_with(b"%PDF-"),
+        "expected PDF header from worker"
+    );
+
+    // 3. Sandbox read error does not leak "searched at /etc/passwd".
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/preview",
+            Some(&cookie),
+            true,
+            json!({ "title": "Sandbox", "source_typ": "#read(\"/etc/passwd\")" }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["ok"], false);
+    let diag_text = v["diagnostics"].to_string();
+    assert!(
+        !diag_text.contains("searched at /etc/passwd"),
+        "unexpected path leak in diagnostics: {diag_text}"
+    );
+
+    // 4. Memory bomb fails cleanly without killing the server.
+    let start_mem = std::time::Instant::now();
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/preview",
+            Some(&cookie),
+            true,
+            json!({ "title": "MemBomb", "source_typ": "#range(300000000).map(x => x*2).len()" }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mem_elapsed = start_mem.elapsed();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["ok"], false, "memory bomb must fail: {v}");
+    assert!(
+        mem_elapsed < std::time::Duration::from_secs(10),
+        "memory bomb took too long: {mem_elapsed:?}"
+    );
+    let mem_diags = v["diagnostics"].to_string().to_ascii_lowercase();
+    assert!(
+        mem_diags.contains("memory")
+            || mem_diags.contains("aborted")
+            || mem_diags.contains("timed out"),
+        "expected memory/abort/timeout diagnostic, got: {mem_diags}"
+    );
+
+    // 5. CPU loop bomb terminates around the 3s timeout.
+    let start_cpu = std::time::Instant::now();
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/preview",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "CpuBomb",
+                "source_typ": "#let s = 0\n#for i in range(5000) { for j in range(5000) { s = calc.rem(s + i + j, 97) } }\n#s"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cpu_elapsed = start_cpu.elapsed();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["ok"], false, "CPU bomb must fail: {v}");
+    assert!(
+        cpu_elapsed < std::time::Duration::from_secs(10),
+        "CPU bomb took too long: {cpu_elapsed:?}"
+    );
+    let cpu_diags = v["diagnostics"].to_string().to_ascii_lowercase();
+    assert!(
+        cpu_diags.contains("timed out"),
+        "expected timeout diagnostic, got: {cpu_diags}"
+    );
+
+    // 6. Normal preview immediately recovers after bomb failures.
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/preview",
+            Some(&cookie),
+            true,
+            json!({ "title": "Recovered", "source_typ": "Back online." }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["ok"], true, "worker pool did not recover: {v}");
 }

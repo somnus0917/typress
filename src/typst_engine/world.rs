@@ -53,6 +53,7 @@ pub struct BlogWorld {
     package_sources: RwLock<HashMap<FileId, Source>>,
     package_files: RwLock<HashMap<FileId, Bytes>>,
     time: Time,
+    deadline: Option<std::time::Instant>,
 }
 
 impl BlogWorld {
@@ -95,7 +96,23 @@ impl BlogWorld {
             package_sources: RwLock::new(HashMap::new()),
             package_files: RwLock::new(HashMap::new()),
             time: Time::system(),
+            deadline: None,
         }
+    }
+
+    pub fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    fn check_deadline(&self) -> FileResult<()> {
+        if self
+            .deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            return Err(FileError::Other(Some("compilation timed out".into())));
+        }
+        Ok(())
     }
 
     pub fn main_id(&self) -> FileId {
@@ -107,21 +124,22 @@ impl BlogWorld {
     }
 
     /// Resolve a `@preview/<name>:<version>/...` package file strictly within `packages_dir`.
-    /// Prevents path traversal and symlink escapes; returns `FileError::NotFound` for anything outside.
+    /// Prevents path traversal and symlink escapes; returns `FileError::AccessDenied` for
+    /// unauthorized namespaces, traversal attempts, or escapes outside `packages_dir`.
     fn resolve_package_path(&self, id: FileId) -> FileResult<PathBuf> {
         let not_found = || FileError::NotFound(PathBuf::from(id.vpath().get_with_slash()));
 
         let VirtualRoot::Package(spec) = id.root() else {
-            return Err(not_found());
+            return Err(FileError::AccessDenied);
         };
 
         // Only allow read-only `@preview/...` packages cached in packages_dir.
         if spec.namespace.as_str() != "preview" {
-            return Err(not_found());
+            return Err(FileError::AccessDenied);
         }
 
         let Some(packages_dir) = &self.packages_dir else {
-            return Err(not_found());
+            return Err(FileError::AccessDenied);
         };
 
         let canonical_root = fs::canonicalize(packages_dir).map_err(|_| not_found())?;
@@ -130,7 +148,7 @@ impl BlogWorld {
         if !is_safe_path_component(spec.namespace.as_str())
             || !is_safe_path_component(spec.name.as_str())
         {
-            return Err(not_found());
+            return Err(FileError::AccessDenied);
         }
 
         let pkg_root = canonical_root
@@ -138,12 +156,15 @@ impl BlogWorld {
             .join(spec.name.as_str())
             .join(spec.version.to_string());
 
-        let realized = id.vpath().realize(&pkg_root).map_err(|_| not_found())?;
+        let realized = id
+            .vpath()
+            .realize(&pkg_root)
+            .map_err(|_| FileError::AccessDenied)?;
         let canonical_target = fs::canonicalize(&realized).map_err(|_| not_found())?;
 
         // Enforce strict containment inside canonical_root (blocks `..` and symlink escape).
         if !canonical_target.starts_with(&canonical_root) {
-            return Err(not_found());
+            return Err(FileError::AccessDenied);
         }
 
         let meta = fs::metadata(&canonical_target).map_err(|_| not_found())?;
@@ -160,7 +181,8 @@ impl BlogWorld {
         }
 
         let path = self.resolve_package_path(id)?;
-        let data = fs::read(&path).map_err(|e| FileError::from_io(e, &path))?;
+        let data = fs::read(&path)
+            .map_err(|e| FileError::from_io(e, Path::new(id.vpath().get_with_slash())))?;
         let bytes = Bytes::new(data);
         self.package_files.write().insert(id, bytes.clone());
         Ok(bytes)
@@ -195,6 +217,7 @@ impl World for BlogWorld {
     }
 
     fn source(&self, id: FileId) -> FileResult<Source> {
+        self.check_deadline()?;
         if id == self.main_id {
             return Ok(self.main_source.clone());
         }
@@ -204,12 +227,11 @@ impl World for BlogWorld {
         if matches!(id.root(), VirtualRoot::Package(_)) {
             return self.read_package_source(id);
         }
-        Err(FileError::NotFound(PathBuf::from(
-            id.vpath().get_with_slash(),
-        )))
+        Err(FileError::AccessDenied)
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
+        self.check_deadline()?;
         if id == self.main_id {
             return Ok(Bytes::from_string(self.main_source.text().to_owned()));
         }
@@ -229,7 +251,7 @@ impl World for BlogWorld {
                 if let Some(bytes) = self.remote_files.get(vpath) {
                     return Ok(bytes.clone());
                 }
-                Err(FileError::NotFound(PathBuf::from(vpath)))
+                Err(FileError::AccessDenied)
             }
             VirtualRoot::Package(_) => self.read_package_bytes(id),
         }

@@ -18,6 +18,10 @@ pub struct Config {
     pub cf_imgbed_auth_code: Option<String>,
     pub cf_imgbed_api_token: Option<String>,
     pub trust_proxy_headers: bool,
+    pub trusted_proxy_hops: usize,
+    pub compile_timeout_secs: u64,
+    pub compile_memory_limit_mb: usize,
+    pub compile_worker_exe: Option<PathBuf>,
 }
 
 impl Config {
@@ -38,7 +42,32 @@ impl Config {
 
         let trust_proxy_headers = env_non_empty("TRUST_PROXY_HEADERS")
             .map(|v| parse_bool(&v))
-            .unwrap_or(true);
+            .unwrap_or(false);
+
+        let trusted_proxy_hops = match env_non_empty("TRUSTED_PROXY_HOPS") {
+            Some(v) => v
+                .parse::<usize>()
+                .context("TRUSTED_PROXY_HOPS must be a valid positive integer")?
+                .max(1),
+            None => 1,
+        };
+
+        let compile_timeout_secs = match env_non_empty("COMPILE_TIMEOUT_SECS") {
+            Some(v) => v
+                .parse::<u64>()
+                .context("COMPILE_TIMEOUT_SECS must be a valid positive integer")?
+                .max(1),
+            None => 15,
+        };
+
+        let compile_memory_limit_mb = match env_non_empty("COMPILE_MEMORY_LIMIT_MB") {
+            Some(v) => v
+                .parse::<usize>()
+                .context("COMPILE_MEMORY_LIMIT_MB must be a valid non-negative integer")?,
+            None => 384,
+        };
+
+        let compile_worker_exe = env_non_empty("TYPRESS_COMPILE_WORKER_BIN").map(PathBuf::from);
 
         let session_ttl_hours = match env_non_empty("SESSION_TTL_HOURS") {
             Some(v) => v
@@ -85,6 +114,10 @@ impl Config {
             cf_imgbed_auth_code,
             cf_imgbed_api_token,
             trust_proxy_headers,
+            trusted_proxy_hops,
+            compile_timeout_secs,
+            compile_memory_limit_mb,
+            compile_worker_exe,
         })
     }
 
@@ -129,4 +162,19 @@ fn parse_bool(value: &str) -> bool {
         value.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bool_handles_truthy_and_falsy_values() {
+        for v in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(parse_bool(v), "expected {v:?} to parse true");
+        }
+        for v in ["0", "false", "no", "off", "", "maybe"] {
+            assert!(!parse_bool(v), "expected {v:?} to parse false");
+        }
+    }
 }

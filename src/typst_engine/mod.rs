@@ -1,12 +1,13 @@
 pub mod html_post;
 pub mod remote_images;
+pub mod worker;
 pub mod world;
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -68,11 +69,26 @@ pub const PDF_CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024;
 /// Target total size after PDF cache LRU eviction (100 MiB).
 pub const PDF_CACHE_TARGET_BYTES: u64 = 100 * 1024 * 1024;
 
+/// Default compile execution timeout when using `TypstEngine::new`.
+pub const DEFAULT_COMPILE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default per-worker compile memory cap (MiB) when using `TypstEngine::new`.
+pub const DEFAULT_COMPILE_MEMORY_LIMIT_MB: usize = 384;
+
+#[derive(Clone)]
+enum ExecutionMode {
+    Worker(Arc<worker::WorkerPool>),
+    InProcess {
+        font_store: Arc<FontStore>,
+        library: Arc<LazyHash<Library>>,
+        compile_timeout: Duration,
+    },
+}
+
 /// Embedded Typst 0.15.1 compilation engine shared across HTTP handlers.
 #[derive(Clone)]
 pub struct TypstEngine {
-    font_store: Arc<FontStore>,
-    library: Arc<LazyHash<Library>>,
+    execution: ExecutionMode,
     compile_semaphore: Arc<Semaphore>,
     pdf_cache_dir: PathBuf,
     img_cache_dir: PathBuf,
@@ -81,18 +97,38 @@ pub struct TypstEngine {
 }
 
 /// Maximum wait time to acquire a Typst compilation worker permit before failing gracefully.
-const COMPILE_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const COMPILE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl TypstEngine {
-    /// Initialize the embedded Typst engine once at startup.
-    ///
-    /// Loads embedded fonts + system fonts (including CJK fonts if installed) and builds
-    /// the Typst standard library with `Feature::Html` enabled.
+    /// Initialize the embedded Typst engine with default in-process execution limits.
     pub fn new(
         pdf_cache_dir: PathBuf,
         img_cache_dir: PathBuf,
         packages_dir: PathBuf,
         max_concurrent_compiles: usize,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_options(
+            pdf_cache_dir,
+            img_cache_dir,
+            packages_dir,
+            max_concurrent_compiles,
+            DEFAULT_COMPILE_TIMEOUT,
+            DEFAULT_COMPILE_MEMORY_LIMIT_MB,
+            None,
+        )
+    }
+
+    /// Initialize the Typst engine with explicit compile timeout, memory limit, and optional
+    /// subprocess worker executable. When `worker_exe` is `Some`, Typst runs exclusively inside
+    /// isolated `--compile-worker` child processes so fonts/memory stay out of the HTTP server.
+    pub fn new_with_options(
+        pdf_cache_dir: PathBuf,
+        img_cache_dir: PathBuf,
+        packages_dir: PathBuf,
+        max_concurrent_compiles: usize,
+        compile_timeout: Duration,
+        compile_memory_limit_mb: usize,
+        worker_exe: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
         fs::create_dir_all(&pdf_cache_dir).with_context(|| {
             format!("failed to create pdf cache dir {}", pdf_cache_dir.display())
@@ -103,18 +139,36 @@ impl TypstEngine {
         fs::create_dir_all(&packages_dir)
             .with_context(|| format!("failed to create packages dir {}", packages_dir.display()))?;
 
-        let mut store = FontStore::new();
-        store.extend(typst_kit::fonts::embedded());
-        store.extend(typst_kit::fonts::system());
+        let max_concurrent = max_concurrent_compiles.max(1);
+        let compile_timeout = compile_timeout.max(Duration::from_secs(1));
 
-        let library = Library::builder()
-            .with_features([Feature::Html].into_iter().collect())
-            .build();
+        let execution = match worker_exe {
+            Some(exe) => ExecutionMode::Worker(Arc::new(worker::WorkerPool::new(
+                exe,
+                compile_timeout,
+                compile_memory_limit_mb,
+                max_concurrent,
+            ))),
+            None => {
+                let mut store = FontStore::new();
+                store.extend(typst_kit::fonts::embedded());
+                store.extend(typst_kit::fonts::system());
+
+                let library = Library::builder()
+                    .with_features([Feature::Html].into_iter().collect())
+                    .build();
+
+                ExecutionMode::InProcess {
+                    font_store: Arc::new(store),
+                    library: Arc::new(LazyHash::new(library)),
+                    compile_timeout,
+                }
+            }
+        };
 
         Ok(Self {
-            font_store: Arc::new(store),
-            library: Arc::new(LazyHash::new(library)),
-            compile_semaphore: Arc::new(Semaphore::new(max_concurrent_compiles.max(1))),
+            execution,
+            compile_semaphore: Arc::new(Semaphore::new(max_concurrent)),
             pdf_cache_dir,
             img_cache_dir,
             packages_dir,
@@ -189,34 +243,57 @@ impl TypstEngine {
                 }
             };
 
-        let library = Arc::clone(&self.library);
-        let font_store = Arc::clone(&self.font_store);
         let packages_dir = Some(self.packages_dir.clone());
         let source_owned = source_typ.to_owned();
         let template_owned = template_code.to_owned();
         let meta_json = serialize_doc_meta(meta);
 
-        match tokio::task::spawn_blocking(move || {
-            compile_html_blocking(
-                library,
+        match &self.execution {
+            ExecutionMode::Worker(pool) => {
+                pool.compile_html(&source_owned, &template_owned, meta_json, packages_dir)
+                    .await
+            }
+            ExecutionMode::InProcess {
                 font_store,
-                &source_owned,
-                &template_owned,
-                meta_json,
-                packages_dir,
-            )
-        })
-        .await
-        {
-            Ok(out) => out,
-            Err(err) => HtmlCompileOutput {
-                ok: false,
-                html: String::new(),
-                toc: Vec::new(),
-                diagnostics: vec![internal_error_diag(&format!(
-                    "compilation task panicked: {err}"
-                ))],
-            },
+                library,
+                compile_timeout,
+            } => {
+                let library = Arc::clone(library);
+                let font_store = Arc::clone(font_store);
+                let timeout = *compile_timeout;
+                let deadline = Instant::now() + timeout;
+                let handle = tokio::task::spawn_blocking(move || {
+                    compile_html_blocking(
+                        library,
+                        font_store,
+                        &source_owned,
+                        &template_owned,
+                        meta_json,
+                        packages_dir,
+                        Some(deadline),
+                    )
+                });
+                match tokio::time::timeout(timeout, handle).await {
+                    Ok(Ok(out)) => out,
+                    Ok(Err(err)) => HtmlCompileOutput {
+                        ok: false,
+                        html: String::new(),
+                        toc: Vec::new(),
+                        diagnostics: vec![internal_error_diag(&format!(
+                            "compilation task panicked: {err}"
+                        ))],
+                    },
+                    Err(_) => HtmlCompileOutput {
+                        ok: false,
+                        html: String::new(),
+                        toc: Vec::new(),
+                        diagnostics: vec![internal_error_diag(&format!(
+                            "compilation timed out after {}s",
+                            timeout.as_secs()
+                        ))],
+                    },
+                }
+            }
         }
     }
 
@@ -277,35 +354,64 @@ impl TypstEngine {
                 }
             };
 
-        let library = Arc::clone(&self.library);
-        let font_store = Arc::clone(&self.font_store);
         let packages_dir = Some(self.packages_dir.clone());
         let source_owned = source_typ.to_owned();
         let template_owned = template_code.to_owned();
         let meta_json = serialize_doc_meta(meta);
 
-        match tokio::task::spawn_blocking(move || {
-            compile_pdf_blocking(
-                library,
+        match &self.execution {
+            ExecutionMode::Worker(pool) => {
+                pool.compile_pdf(
+                    &source_owned,
+                    &template_owned,
+                    meta_json,
+                    fetched.manifest_json,
+                    fetched.files,
+                    packages_dir,
+                )
+                .await
+            }
+            ExecutionMode::InProcess {
                 font_store,
-                &source_owned,
-                &template_owned,
-                meta_json,
-                fetched.manifest_json,
-                fetched.files,
-                packages_dir,
-            )
-        })
-        .await
-        {
-            Ok(out) => out,
-            Err(err) => PdfCompileOutput {
-                ok: false,
-                pdf: Vec::new(),
-                diagnostics: vec![internal_error_diag(&format!(
-                    "PDF compilation task panicked: {err}"
-                ))],
-            },
+                library,
+                compile_timeout,
+            } => {
+                let library = Arc::clone(library);
+                let font_store = Arc::clone(font_store);
+                let timeout = *compile_timeout;
+                let deadline = Instant::now() + timeout;
+                let handle = tokio::task::spawn_blocking(move || {
+                    compile_pdf_blocking(
+                        library,
+                        font_store,
+                        &source_owned,
+                        &template_owned,
+                        meta_json,
+                        fetched.manifest_json,
+                        fetched.files,
+                        packages_dir,
+                        Some(deadline),
+                    )
+                });
+                match tokio::time::timeout(timeout, handle).await {
+                    Ok(Ok(out)) => out,
+                    Ok(Err(err)) => PdfCompileOutput {
+                        ok: false,
+                        pdf: Vec::new(),
+                        diagnostics: vec![internal_error_diag(&format!(
+                            "PDF compilation task panicked: {err}"
+                        ))],
+                    },
+                    Err(_) => PdfCompileOutput {
+                        ok: false,
+                        pdf: Vec::new(),
+                        diagnostics: vec![internal_error_diag(&format!(
+                            "compilation timed out after {}s",
+                            timeout.as_secs()
+                        ))],
+                    },
+                }
+            }
         }
     }
 
@@ -553,15 +659,17 @@ async fn read_cached_pdf(cache_path: &Path) -> Option<Vec<u8>> {
     }
 }
 
-fn compile_html_blocking(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_html_blocking(
     library: Arc<LazyHash<Library>>,
     font_store: Arc<FontStore>,
     source_typ: &str,
     template_code: &str,
     meta_json: String,
     packages_dir: Option<PathBuf>,
+    deadline: Option<Instant>,
 ) -> HtmlCompileOutput {
-    let world = BlogWorld::new(
+    let mut world = BlogWorld::new(
         library,
         font_store,
         source_typ,
@@ -571,6 +679,9 @@ fn compile_html_blocking(
         HashMap::new(),
         packages_dir,
     );
+    if let Some(d) = deadline {
+        world = world.with_deadline(d);
+    }
 
     let warned = typst::compile::<HtmlDocument>(&world);
     let mut diagnostics = convert_diagnostics(&world, &warned.warnings, true);
@@ -609,7 +720,7 @@ fn compile_html_blocking(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compile_pdf_blocking(
+pub(crate) fn compile_pdf_blocking(
     library: Arc<LazyHash<Library>>,
     font_store: Arc<FontStore>,
     source_typ: &str,
@@ -618,8 +729,9 @@ fn compile_pdf_blocking(
     manifest_json: String,
     remote_files: HashMap<String, typst::foundations::Bytes>,
     packages_dir: Option<PathBuf>,
+    deadline: Option<Instant>,
 ) -> PdfCompileOutput {
-    let world = BlogWorld::new(
+    let mut world = BlogWorld::new(
         library,
         font_store,
         source_typ,
@@ -629,6 +741,9 @@ fn compile_pdf_blocking(
         remote_files,
         packages_dir,
     );
+    if let Some(d) = deadline {
+        world = world.with_deadline(d);
+    }
 
     // Note: `typst::compile`'s output type `T` is inferred as `typst_layout::PagedDocument`
     // directly from passing `&doc` to `typst_pdf::pdf`.
@@ -754,7 +869,7 @@ fn resolve_diag_span(
     Some((file_name, line, column))
 }
 
-fn internal_error_diag(msg: &str) -> DiagnosticItem {
+pub(crate) fn internal_error_diag(msg: &str) -> DiagnosticItem {
     DiagnosticItem {
         severity: "error".to_string(),
         file: "post.typ".to_string(),
@@ -993,6 +1108,13 @@ Hello world with $a^2 + b^2 = c^2$.
             !out.ok,
             "reading host filesystem must fail inside BlogWorld sandbox"
         );
+        for d in &out.diagnostics {
+            assert!(
+                !d.message.contains("searched at /etc/passwd"),
+                "sandbox error must not leak searched filesystem path: {}",
+                d.message
+            );
+        }
     }
 
     #[tokio::test]

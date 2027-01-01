@@ -6,8 +6,12 @@ use tracing_subscriber::EnvFilter;
 use typress::config::Config;
 
 fn main() -> anyhow::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("--healthcheck") {
+    let first_arg = std::env::args().nth(1);
+    if first_arg.as_deref() == Some("--healthcheck") {
         std::process::exit(run_healthcheck());
+    }
+    if first_arg.as_deref() == Some("--compile-worker") {
+        std::process::exit(typress::typst_engine::worker::run_compile_worker_main());
     }
 
     tokio::runtime::Builder::new_multi_thread()
@@ -60,7 +64,10 @@ async fn run_server() -> anyhow::Result<()> {
         )
         .init();
 
-    let config = Config::from_env()?;
+    let mut config = Config::from_env()?;
+    if config.compile_worker_exe.is_none() {
+        config.compile_worker_exe = std::env::current_exe().ok();
+    }
     let state = typress::bootstrap(&config).await?;
     let pool = state.pool.clone();
     let cleanup_pool = state.pool.clone();

@@ -116,37 +116,62 @@ impl LoginRateLimiter {
     }
 }
 
+static WARNED_MISSING_PEER_IP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn parse_valid_ip(raw: &str) -> Option<String> {
+    raw.trim()
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| ip.to_string())
+}
+
 pub fn extract_client_key_with_peer(
     headers: &HeaderMap,
     peer_ip: Option<std::net::IpAddr>,
     trust_proxy_headers: bool,
+    trusted_proxy_hops: usize,
 ) -> String {
     if trust_proxy_headers {
         if let Some(ip) = headers
             .get("cf-connecting-ip")
             .and_then(|v| v.to_str().ok())
+            .and_then(parse_valid_ip)
+        {
+            return ip;
+        }
+        let tokens: Vec<&str> = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            return ip.chars().take(128).collect();
-        }
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-            && let Some(first) = xff
-                .split(',')
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            return first.chars().take(128).collect();
+            .collect();
+        if !tokens.is_empty() {
+            // Walk right-to-left skipping `trusted_proxy_hops` hops without pre-filtering
+            // non-IP entries, so attacker-prepended garbage cannot shift the hop index.
+            let hops = trusted_proxy_hops.max(1);
+            let idx = tokens.len().saturating_sub(hops);
+            if let Some(ip) = parse_valid_ip(tokens[idx]) {
+                return ip;
+            }
         }
     }
-    peer_ip
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|| "global".to_string())
+    if let Some(ip) = peer_ip {
+        return ip.to_string();
+    }
+    if !WARNED_MISSING_PEER_IP.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            "ConnectInfo<SocketAddr> is missing and no valid proxy IP header was found; falling back to shared \"global\" login rate-limit bucket"
+        );
+    }
+    "global".to_string()
 }
 
+#[cfg(test)]
 pub fn extract_client_key(headers: &HeaderMap) -> String {
-    extract_client_key_with_peer(headers, None, true)
+    extract_client_key_with_peer(headers, None, true, 1)
 }
 
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
@@ -526,12 +551,14 @@ mod tests {
         let mut headers = HeaderMap::new();
         assert_eq!(extract_client_key(&headers), "global");
 
+        // With default trusted_proxy_hops=1, the rightmost entry is selected.
         headers.insert(
             "x-forwarded-for",
             HeaderValue::from_static("198.51.100.2, 10.0.0.1"),
         );
-        assert_eq!(extract_client_key(&headers), "198.51.100.2");
+        assert_eq!(extract_client_key(&headers), "10.0.0.1");
 
+        // Valid CF-Connecting-IP takes precedence over X-Forwarded-For.
         headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.5"));
         assert_eq!(extract_client_key(&headers), "203.0.113.5");
     }
@@ -553,23 +580,90 @@ mod tests {
     }
 
     #[test]
-    fn extract_client_key_respects_trust_proxy_flag() {
+    fn extract_client_key_respects_trust_proxy_flag_and_hops() {
+        let peer: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+
         let mut headers = HeaderMap::new();
         headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.99"));
         headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.42"));
-        let peer: std::net::IpAddr = "192.0.2.10".parse().unwrap();
 
         assert_eq!(
-            extract_client_key_with_peer(&headers, Some(peer), true),
+            extract_client_key_with_peer(&headers, Some(peer), true, 1),
             "203.0.113.99"
         );
         assert_eq!(
-            extract_client_key_with_peer(&headers, Some(peer), false),
+            extract_client_key_with_peer(&headers, Some(peer), false, 1),
             "192.0.2.10"
         );
         assert_eq!(
-            extract_client_key_with_peer(&headers, None, false),
+            extract_client_key_with_peer(&headers, None, false, 1),
             "global"
+        );
+
+        // Right-to-left XFF selection for 1 hop and 2 hops.
+        let mut xff = HeaderMap::new();
+        xff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.1.1.1, 203.0.113.50"),
+        );
+        assert_eq!(
+            extract_client_key_with_peer(&xff, Some(peer), true, 1),
+            "203.0.113.50"
+        );
+
+        let mut xff2 = HeaderMap::new();
+        xff2.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.1.1.1, 203.0.113.50, 172.70.1.5"),
+        );
+        assert_eq!(
+            extract_client_key_with_peer(&xff2, Some(peer), true, 2),
+            "203.0.113.50"
+        );
+
+        // Multiple X-Forwarded-For headers are concatenated in order.
+        let mut multi = HeaderMap::new();
+        multi.append("x-forwarded-for", HeaderValue::from_static("1.1.1.1"));
+        multi.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.50, 172.70.1.5"),
+        );
+        assert_eq!(
+            extract_client_key_with_peer(&multi, Some(peer), true, 2),
+            "203.0.113.50"
+        );
+
+        // Prepended non-IP garbage does not shift the hop index.
+        let mut garbage = HeaderMap::new();
+        garbage.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("garbage, 203.0.113.50"),
+        );
+        assert_eq!(
+            extract_client_key_with_peer(&garbage, Some(peer), true, 1),
+            "203.0.113.50"
+        );
+
+        // Invalid rightmost token falls back to peer_ip.
+        let mut bad_right = HeaderMap::new();
+        bad_right.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.50, not-an-ip"),
+        );
+        assert_eq!(
+            extract_client_key_with_peer(&bad_right, Some(peer), true, 1),
+            "192.0.2.10"
+        );
+
+        // IPv6 canonicalization.
+        let mut v6 = HeaderMap::new();
+        v6.insert(
+            "cf-connecting-ip",
+            HeaderValue::from_static("2001:0db8::0001"),
+        );
+        assert_eq!(
+            extract_client_key_with_peer(&v6, Some(peer), true, 1),
+            "2001:db8::1"
         );
     }
 

@@ -48,8 +48,12 @@ async fn login(
     let peer_ip = extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0.ip());
-    let client_key =
-        auth::extract_client_key_with_peer(&headers, peer_ip, state.config.trust_proxy_headers);
+    let client_key = auth::extract_client_key_with_peer(
+        &headers,
+        peer_ip,
+        state.config.trust_proxy_headers,
+        state.config.trusted_proxy_hops,
+    );
     let rate_check = state.login_limiter.lock().check_allowed(&client_key);
     if let Err(retry_after) = rate_check {
         let mut resp = (

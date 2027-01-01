@@ -276,7 +276,12 @@ pub(super) async fn change_password(
         .map(|c| c.0.ip());
     let pw_key = format!(
         "pwchange:{}",
-        auth::extract_client_key_with_peer(&headers, peer_ip, state.config.trust_proxy_headers)
+        auth::extract_client_key_with_peer(
+            &headers,
+            peer_ip,
+            state.config.trust_proxy_headers,
+            state.config.trusted_proxy_hops,
+        )
     );
     if let Err(retry_after) = state.login_limiter.lock().check_allowed(&pw_key) {
         let mut resp = (

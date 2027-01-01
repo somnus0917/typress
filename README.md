@@ -74,9 +74,12 @@ All runtime data (SQLite DB, PDF cache, image cache, Typst packages cache) is st
 | `ADMIN_PASSWORD` | — | Plaintext admin password (hashed with Argon2id on startup) |
 | `ADMIN_PASSWORD_HASH` | — | Precomputed Argon2id PHC hash (takes precedence) |
 | `COOKIE_SECURE` | `false` | Set `true` behind HTTPS |
-| `TRUST_PROXY_HEADERS` | `true` | Trust `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Forwarded-Host` from a reverse proxy (set `false` when exposed directly) |
+| `TRUST_PROXY_HEADERS` | `false` | Trust `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Forwarded-Host` from a reverse proxy (only set `true` behind a trusted proxy with port 3000 unexposed) |
+| `TRUSTED_PROXY_HOPS` | `1` | Number of trusted proxy hops to skip from the right side of `X-Forwarded-For` when `TRUST_PROXY_HEADERS=true` |
 | `SESSION_TTL_HOURS` | `168` | Session lifetime in hours |
 | `MAX_CONCURRENT_COMPILES` | `2` | Max concurrent Typst compilations (30s queue timeout) |
+| `COMPILE_TIMEOUT_SECS` | `15` | Per-compilation execution timeout in seconds (kills isolated worker subprocess) |
+| `COMPILE_MEMORY_LIMIT_MB` | `384` | Per-worker compile memory limit in MiB (`0` disables limit; enforced via RSS watchdog + `RLIMIT_AS`) |
 | `MAX_UPLOAD_MB` | `15` | Max image upload size (MB) |
 | `CF_IMGBED_BASE_URL` | `https://img.saulchen.com` | Default Cloudflare ImgBed URL |
 | `CF_IMGBED_AUTH_CODE` | — | Optional ImgBed `AUTH_CODE` |
@@ -143,11 +146,12 @@ Policy for future schema changes:
 
 ## Reverse Proxy (HTTPS) Examples
 
-When running behind a reverse proxy, set in `.env`:
+Only enable `TRUST_PROXY_HEADERS=true` when TyPress sits behind a trusted reverse proxy (Cloudflare / Nginx / Caddy) and port `3000` is **not** directly exposed to the public internet. Adjust `TRUSTED_PROXY_HOPS` to match the number of trusted proxies appending to `X-Forwarded-For` (TyPress reads right-to-left).
 
 ```env
 COOKIE_SECURE=true
 TRUST_PROXY_HEADERS=true
+TRUSTED_PROXY_HOPS=1
 ```
 
 ### Caddy

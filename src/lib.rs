@@ -146,11 +146,14 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<AppState> {
     let _ = queries::purge_expired_preview_tokens(&pool).await;
     let admin_password_hash = auth::resolve_admin_password_hash(&pool, config).await?;
 
-    let engine = TypstEngine::new(
+    let engine = TypstEngine::new_with_options(
         config.pdf_cache_dir(),
         config.img_cache_dir(),
         config.packages_dir(),
         config.max_concurrent_compiles,
+        std::time::Duration::from_secs(config.compile_timeout_secs),
+        config.compile_memory_limit_mb,
+        config.compile_worker_exe.clone(),
     )?;
 
     let upload_http_client = reqwest::Client::builder()

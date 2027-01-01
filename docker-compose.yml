@@ -9,5 +9,5 @@ services:
       - .env
     volumes:
       - ./data:/data
-    # Optional: cap container memory on low-RAM VPS hosts
-    # mem_limit: 512m
+    # Cap container memory to contain runaway compilations on VPS hosts
+    mem_limit: 512m
