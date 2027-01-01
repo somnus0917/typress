@@ -32,10 +32,15 @@ struct AuthMeResponse {
 
 async fn login(
     State(state): State<AppState>,
+    extensions: axum::http::Extensions,
     headers: HeaderMap,
     Json(payload): Json<LoginRequest>,
 ) -> Response {
-    let client_key = auth::extract_client_key(&headers);
+    let peer_ip = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let client_key =
+        auth::extract_client_key_with_peer(&headers, peer_ip, state.config.trust_proxy_headers);
     let rate_check = state.login_limiter.lock().check_allowed(&client_key);
     if let Err(retry_after) = rate_check {
         let mut resp = (
@@ -54,7 +59,12 @@ async fn login(
 
     let username_ok = payload.username.trim() == state.config.admin_username;
     let current_hash = state.admin_password_hash.read().clone();
-    let password_ok = auth::verify_password(&payload.password, &current_hash);
+    let candidate_password = payload.password.clone();
+    let password_ok = tokio::task::spawn_blocking(move || {
+        auth::verify_password(&candidate_password, &current_hash)
+    })
+    .await
+    .unwrap_or(false);
 
     if !username_ok || !password_ok {
         state.login_limiter.lock().record_failure(&client_key);

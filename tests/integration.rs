@@ -37,6 +37,7 @@ fn test_config(temp_dir: &TempDir) -> Config {
         cf_imgbed_base_url: "https://img.saulchen.com".to_string(),
         cf_imgbed_auth_code: Some("super-secret-auth-code".to_string()),
         cf_imgbed_api_token: Some("super-secret-api-token".to_string()),
+        trust_proxy_headers: true,
     }
 }
 
@@ -3792,3 +3793,579 @@ async fn test_real_upgrade_migration_0001_to_0002_backfill_render_and_pdf() {
         "migrated legacy post PDF must start with %PDF-"
     );
 }
+
+#[tokio::test]
+async fn test_concurrent_update_post_no_sqlite_busy() {
+    let (_dir, _cfg, _state, app) = setup_app().await;
+    let cookie = login_admin(&app).await;
+
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Concurrent Post",
+                "slug": "concurrent-post",
+                "summary": "init",
+                "source_typ": "Hello world.",
+                "status": "published",
+                "tags": ["concurrency"]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let created: Value = serde_json::from_slice(&body).unwrap();
+    let post_id = created["id"].as_i64().unwrap();
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for i in 0..8 {
+        let app_clone = app.clone();
+        let cookie_clone = cookie.clone();
+        join_set.spawn(async move {
+            send_req(
+                &app_clone,
+                json_req(
+                    Method::PUT,
+                    &format!("/api/admin/posts/{post_id}"),
+                    Some(&cookie_clone),
+                    true,
+                    json!({
+                        "title": format!("Concurrent Post #{i}"),
+                        "slug": "concurrent-post",
+                        "summary": format!("summary {i}"),
+                        "source_typ": format!("Body update iteration {i}."),
+                        "status": "published",
+                        "tags": ["concurrency"]
+                    }),
+                ),
+            )
+            .await
+        });
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        let (st, _, resp_body) = res.expect("task should not panic");
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "concurrent update must succeed without SQLITE_BUSY/500, got: {}",
+            String::from_utf8_lossy(&resp_body)
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_settings_preserve_omitted_giscus_and_invalidate_pdf_on_author_change() {
+    let (dir, _cfg, _state, app) = setup_app().await;
+    let cookie = login_admin(&app).await;
+
+    // 1. Configure Giscus initially
+    let (st, _, _) = send_req(
+        &app,
+        json_req(
+            Method::PUT,
+            "/api/admin/settings",
+            Some(&cookie),
+            true,
+            json!({
+                "site_title": "TyPress",
+                "site_subtitle": "Sub",
+                "site_url": "https://blog.example.com",
+                "author_name": "Author A",
+                "pdf_allowed_image_hosts": "img.saulchen.com",
+                "uploader_config": { "mode": "disabled" },
+                "giscus_repo": "owner/repo",
+                "giscus_repo_id": "R_123",
+                "giscus_category": "General",
+                "giscus_category_id": "DIC_456"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Seed a cached PDF file to verify full invalidation when author_name changes.
+    let pdf_cache_dir = dir.path().join("pdf-cache");
+    let fake_pdf = pdf_cache_dir.join("welcome-to-typress-0123456789abcdef.pdf");
+    std::fs::write(&fake_pdf, b"%PDF-1.7 fake").unwrap();
+    assert!(fake_pdf.exists());
+
+    // 2. Update settings omitting giscus_* AND changing author_name
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::PUT,
+            "/api/admin/settings",
+            Some(&cookie),
+            true,
+            json!({
+                "site_title": "TyPress Updated",
+                "site_subtitle": "Sub",
+                "site_url": "https://blog.example.com",
+                "author_name": "Author B",
+                "pdf_allowed_image_hosts": "img.saulchen.com",
+                "uploader_config": { "mode": "disabled" }
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let updated: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(updated["giscus_repo"], "owner/repo");
+    assert_eq!(updated["giscus_repo_id"], "R_123");
+    assert_eq!(updated["giscus_category"], "General");
+    assert_eq!(updated["giscus_category_id"], "DIC_456");
+    assert!(!fake_pdf.exists(), "changing author_name must clear PDF cache");
+
+    // 3. Explicit empty strings clear giscus_*
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::PUT,
+            "/api/admin/settings",
+            Some(&cookie),
+            true,
+            json!({
+                "site_title": "TyPress Updated",
+                "site_subtitle": "Sub",
+                "site_url": "https://blog.example.com",
+                "author_name": "Author B",
+                "pdf_allowed_image_hosts": "img.saulchen.com",
+                "uploader_config": { "mode": "disabled" },
+                "giscus_repo": "",
+                "giscus_repo_id": "",
+                "giscus_category": "",
+                "giscus_category_id": ""
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cleared: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cleared["giscus_repo"], "");
+    assert_eq!(cleared["giscus_repo_id"], "");
+    assert_eq!(cleared["giscus_category"], "");
+    assert_eq!(cleared["giscus_category_id"], "");
+}
+
+#[tokio::test]
+async fn test_scheduled_page_appears_in_nav_automatically_after_publish_time() {
+    let (_dir, _cfg, _state, app) = setup_app().await;
+    let cookie = login_admin(&app).await;
+
+    let future_ts = (chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+    let (st, _, _) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Future Nav Page",
+                "slug": "future-nav",
+                "source_typ": "Hello future page.",
+                "status": "published",
+                "kind": "page",
+                "published_at": future_ts
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Warm cache while page is still in the future.
+    let (st, _, body) = send_req(&app, empty_req(Method::GET, "/", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    let html_before = String::from_utf8(body).unwrap();
+    assert!(!html_before.contains("Future Nav Page"));
+
+    // Wait past published_at without triggering any admin cache invalidation.
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+
+    let (st, _, body) = send_req(&app, empty_req(Method::GET, "/", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    let html_after = String::from_utf8(body).unwrap();
+    assert!(
+        html_after.contains("Future Nav Page"),
+        "scheduled standalone page must appear in nav automatically once published_at passes"
+    );
+}
+
+#[tokio::test]
+async fn test_change_password_rate_limit_returns_429() {
+    let dir = tempfile::tempdir().expect("create temp DATA_DIR");
+    let initial_hash = auth::hash_password("initial-db-password").unwrap();
+    let cfg = Config {
+        bind_addr: "127.0.0.1:0".to_string(),
+        data_dir: dir.path().to_path_buf(),
+        admin_username: TEST_ADMIN_USER.to_string(),
+        admin_password: None,
+        admin_password_hash: None,
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        max_concurrent_compiles: 2,
+        max_upload_mb: 15,
+        cf_imgbed_base_url: "https://img.saulchen.com".to_string(),
+        cf_imgbed_auth_code: None,
+        cf_imgbed_api_token: None,
+        trust_proxy_headers: true,
+    };
+    let state = bootstrap(&cfg).await.expect("bootstrap");
+    queries::set_setting(&state.pool, auth::ADMIN_PASSWORD_HASH_SETTING, &initial_hash)
+        .await
+        .unwrap();
+    *state.admin_password_hash.write() = initial_hash;
+    let app = build_app(state);
+
+    let (st, headers, _) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/auth/login",
+            None,
+            false,
+            json!({ "username": TEST_ADMIN_USER, "password": "initial-db-password" }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cookie = extract_cookie_pair(&headers).unwrap();
+
+    for _ in 0..10 {
+        let (st, _, _) = send_req(
+            &app,
+            json_req(
+                Method::PUT,
+                "/api/admin/account/password",
+                Some(&cookie),
+                true,
+                json!({
+                    "current_password": "wrong-password",
+                    "new_password": "brand-new-strong-password",
+                    "revoke_other_sessions": false
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    let (st, headers, _) = send_req(
+        &app,
+        json_req(
+            Method::PUT,
+            "/api/admin/account/password",
+            Some(&cookie),
+            true,
+            json!({
+                "current_password": "wrong-password",
+                "new_password": "brand-new-strong-password",
+                "revoke_other_sessions": false
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.get(RETRY_AFTER).is_some());
+}
+
+#[tokio::test]
+async fn test_uncompiled_draft_preview_shows_warning_callout() {
+    let (_dir, _cfg, _state, app) = setup_app().await;
+    let cookie = login_admin(&app).await;
+
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Broken Draft",
+                "slug": "broken-draft",
+                "source_typ": "#let broken = (",
+                "status": "draft"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let created: Value = serde_json::from_slice(&body).unwrap();
+    let post_id = created["id"].as_i64().unwrap();
+    assert_eq!(created["compiled_ok"], false);
+
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            &format!("/api/admin/posts/{post_id}/preview-token"),
+            Some(&cookie),
+            true,
+            json!({ "ttl_hours": 24 }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tok: Value = serde_json::from_slice(&body).unwrap();
+    let url = tok["url"].as_str().unwrap();
+
+    let (st, _, body) = send_req(&app, empty_req(Method::GET, url, None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    let html = String::from_utf8(body).unwrap();
+    assert!(
+        html.contains("草稿尚未通过编译"),
+        "uncompiled draft preview must show warning callout"
+    );
+}
+
+#[tokio::test]
+async fn test_backup_import_roundtrip_and_secret_preservation() {
+    let (_dir, _cfg, state, app) = setup_app().await;
+    let cookie = login_admin(&app).await;
+
+    // Create a post to export
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/posts",
+            Some(&cookie),
+            true,
+            json!({
+                "title": "Backup Sentinel",
+                "slug": "backup-sentinel",
+                "summary": "Round-trip summary",
+                "source_typ": "Unique token backup-restore-xyz123 inside body.",
+                "status": "published",
+                "tags": ["backup", "rust"]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let created: Value = serde_json::from_slice(&body).unwrap();
+    let post_id = created["id"].as_i64().unwrap();
+
+    // Export backup (contains masked "***" uploader secrets)
+    let (st, _, export_bytes) = send_req(
+        &app,
+        empty_req(Method::GET, "/api/admin/export", Some(&cookie), false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let backup: Value = serde_json::from_slice(&export_bytes).unwrap();
+    assert_eq!(
+        backup["settings"]["uploader_config"]["auth_code"],
+        MASKED_SECRET
+    );
+
+    // Delete the post and verify invalid template import is rejected with 400
+    let (st, _, _) = send_req(
+        &app,
+        empty_req(
+            Method::DELETE,
+            &format!("/api/admin/posts/{post_id}"),
+            Some(&cookie),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/import",
+            Some(&cookie),
+            true,
+            json!({
+                "mode": "skip_existing",
+                "import_templates": true,
+                "import_settings": false,
+                "backup": {
+                    "format_version": 1,
+                    "templates": [{ "typst_code": "#let bad = (", "custom_css": "", "is_active": 1 }],
+                    "posts": []
+                }
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Import real backup with import_settings: true (masked secrets MUST NOT overwrite DB secrets)
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/import",
+            Some(&cookie),
+            true,
+            json!({
+                "mode": "skip_existing",
+                "import_templates": false,
+                "import_settings": true,
+                "backup": backup
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "import failed: {}", String::from_utf8_lossy(&body));
+    let res: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(res["created_posts"], 1);
+    assert_eq!(res["skipped_posts"], 1); // welcome-to-typress already exists
+    assert_eq!(res["settings_imported"], true);
+
+    // Verify FTS search finds the restored post
+    let (st, _, body) = send_req(
+        &app,
+        empty_req(Method::GET, "/api/search?q=backup-restore-xyz123", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let search_res: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(search_res["results"].as_array().unwrap().len(), 1);
+    assert_eq!(search_res["results"][0]["slug"], "backup-sentinel");
+
+    // Verify stored uploader secrets were preserved verbatim
+    let settings = queries::get_site_settings(&state.pool).await.unwrap();
+    let stored_uploader: UploaderConfig =
+        serde_json::from_str(&settings.uploader_config).unwrap();
+    assert_eq!(stored_uploader.auth_code, "super-secret-auth-code");
+    assert_eq!(stored_uploader.api_token, "super-secret-api-token");
+
+    // Import again in overwrite mode -> updates both posts
+    let (st, _, body) = send_req(
+        &app,
+        json_req(
+            Method::POST,
+            "/api/admin/import",
+            Some(&cookie),
+            true,
+            json!({
+                "mode": "overwrite",
+                "import_templates": false,
+                "import_settings": false,
+                "backup": backup
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let overwrite_res: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(overwrite_res["created_posts"], 0);
+    assert_eq!(overwrite_res["updated_posts"], 2);
+}
+
+#[tokio::test]
+async fn test_security_headers_csp_and_offline_cm6_bundle() {
+    let (_dir, _cfg, _state, app) = setup_app().await;
+
+    // 1. Public HTML gets public CSP allowing giscus.app + Permissions-Policy
+    let (st, headers, _) = send_req(&app, empty_req(Method::GET, "/", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    let pub_csp = headers
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .expect("public HTML must include CSP");
+    assert!(pub_csp.contains("https://giscus.app"));
+    assert_eq!(
+        headers.get("permissions-policy").and_then(|v| v.to_str().ok()),
+        Some("camera=(), microphone=(), geolocation=(), payment=()")
+    );
+
+    // 2. /admin HTML gets stricter admin CSP (no giscus.app, no esm.sh)
+    let (st, headers, _) = send_req(&app, empty_req(Method::GET, "/admin", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_csp = headers
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .expect("/admin HTML must include CSP");
+    assert!(!admin_csp.contains("giscus.app"));
+    assert!(!admin_csp.contains("esm.sh"));
+    assert!(admin_csp.contains("frame-src 'none'"));
+
+    // 3. PDF response has Permissions-Policy and NO CSP (so built-in PDF viewers work)
+    let (st, headers, pdf_body) = send_req(
+        &app,
+        empty_req(Method::GET, "/posts/welcome-to-typress/pdf", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(pdf_body.starts_with(b"%PDF-"));
+    assert!(headers.get("permissions-policy").is_some());
+    assert!(
+        headers.get("content-security-policy").is_none(),
+        "PDF responses must NOT include CSP header"
+    );
+
+    // 4. Offline CM6 + Typst bundle is served and admin.js has zero esm.sh references
+    let (st, _, cm_body) = send_req(
+        &app,
+        empty_req(Method::GET, "/static/admin/vendor/cm6-typst.js", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cm_body.len() > 10_000, "CM6 bundle should be non-trivial");
+
+    let (st, _, admin_js_body) = send_req(
+        &app,
+        empty_req(Method::GET, "/static/admin/admin.js", None, false),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_js = String::from_utf8(admin_js_body).unwrap();
+    assert!(!admin_js.contains("esm.sh"));
+    assert!(admin_js.contains("/static/admin/vendor/cm6-typst.js"));
+}
+
+#[tokio::test]
+async fn test_mobile_adaptation_markup_and_styles() {
+    let (_dir, _cfg, _state, app) = setup_app().await;
+
+    // 1. Public home HTML includes viewport-fit=cover and mobile hamburger nav markup
+    let (st, _, home_body) = send_req(&app, empty_req(Method::GET, "/", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    let home_html = String::from_utf8(home_body).unwrap();
+    assert!(home_html.contains("viewport-fit=cover"));
+    assert!(home_html.contains("id=\"mobile-nav-toggle\""));
+    assert!(home_html.contains("id=\"mobile-nav-panel\""));
+    assert!(home_html.contains("id=\"mobile-nav-backdrop\""));
+
+    // 2. Admin SPA HTML includes viewport-fit=cover and ?v= asset cache-busting
+    let ver = typress::routes::static_assets::assets_fingerprint();
+    let (st, _, admin_body) = send_req(&app, empty_req(Method::GET, "/admin", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_html = String::from_utf8(admin_body).unwrap();
+    assert!(admin_html.contains("viewport-fit=cover"));
+    assert!(admin_html.contains(&format!("/static/css/blog.css?v={ver}")));
+    assert!(admin_html.contains(&format!("/static/admin/admin.css?v={ver}")));
+    assert!(admin_html.contains(&format!("/static/admin/admin.js?v={ver}")));
+
+    // 3. Public CSS includes safe-area insets and mobile nav panel rules
+    let (st, _, blog_css_body) =
+        send_req(&app, empty_req(Method::GET, "/static/css/blog.css", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    let blog_css = String::from_utf8(blog_css_body).unwrap();
+    assert!(blog_css.contains("safe-area-inset-"));
+    assert!(blog_css.contains(".mobile-nav-panel"));
+
+    // 4. Admin CSS includes <=640px responsive rules, cards view, and safe-area support
+    let (st, _, admin_css_body) =
+        send_req(&app, empty_req(Method::GET, "/static/admin/admin.css", None, false)).await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_css = String::from_utf8(admin_css_body).unwrap();
+    assert!(admin_css.contains("@media (max-width: 640px)"));
+    assert!(admin_css.contains(".posts-cards"));
+    assert!(admin_css.contains(".admin-mobile-topbar"));
+    assert!(admin_css.contains(".diff-lineno-single"));
+    assert!(admin_css.contains("flex: 0 0 auto;"));
+}
+

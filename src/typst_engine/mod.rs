@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,12 @@ pub struct PdfCompileOutput {
     pub diagnostics: Vec<DiagnosticItem>,
 }
 
+/// Maximum total size of the on-disk PDF cache before LRU eviction (200 MiB).
+pub const PDF_CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Target total size after PDF cache LRU eviction (100 MiB).
+pub const PDF_CACHE_TARGET_BYTES: u64 = 100 * 1024 * 1024;
+
 /// Embedded Typst 0.15.1 compilation engine shared across HTTP handlers.
 #[derive(Clone)]
 pub struct TypstEngine {
@@ -71,7 +77,6 @@ pub struct TypstEngine {
     pdf_cache_dir: PathBuf,
     img_cache_dir: PathBuf,
     packages_dir: PathBuf,
-    http_client: reqwest::Client,
     pdf_inflight: Arc<parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
 }
 
@@ -101,13 +106,6 @@ impl TypstEngine {
             .with_features([Feature::Html].into_iter().collect())
             .build();
 
-        let http_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(remote_images::FETCH_TIMEOUT_SECS))
-            .user_agent("TyPress/0.1")
-            .build()
-            .context("failed to build HTTP client for TypstEngine")?;
-
         Ok(Self {
             font_store: Arc::new(store),
             library: Arc::new(LazyHash::new(library)),
@@ -115,14 +113,8 @@ impl TypstEngine {
             pdf_cache_dir,
             img_cache_dir,
             packages_dir,
-            http_client,
             pdf_inflight: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         })
-    }
-
-    /// Access the shared HTTP client.
-    pub fn http_client(&self) -> &reqwest::Client {
-        &self.http_client
     }
 
     /// Compute the deterministic content hash used for PDF cache keys and HTTP ETags.
@@ -383,9 +375,42 @@ impl TypstEngine {
             if !cache_path.exists() {
                 tracing::warn!(error = %err, "failed to rename temp PDF cache file");
             }
+        } else {
+            let pdf_dir = self.pdf_cache_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                remote_images::evict_cache_if_needed(
+                    &pdf_dir,
+                    PDF_CACHE_MAX_BYTES,
+                    PDF_CACHE_TARGET_BYTES,
+                );
+            })
+            .await;
         }
 
         Ok(out.pdf)
+    }
+
+    /// Delete all cached PDF files (e.g. after template update or global author metadata change).
+    pub fn invalidate_all_pdf_cache(&self) {
+        let Ok(entries) = fs::read_dir(&self.pdf_cache_dir) else {
+            return;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".pdf") && !name.contains(".tmp.") {
+                if let Err(err) = fs::remove_file(&path) {
+                    tracing::warn!(
+                        error = %err,
+                        path = %path.display(),
+                        "failed to remove stale PDF cache file"
+                    );
+                }
+            }
+        }
     }
 
     /// Delete all cached PDF files belonging to `slug` (e.g. after edit, delete, or slug rename).
@@ -486,6 +511,11 @@ fn serialize_doc_meta(meta: &DocMeta) -> String {
 async fn read_cached_pdf(cache_path: &Path) -> Option<Vec<u8>> {
     let bytes = tokio::fs::read(cache_path).await.ok()?;
     if bytes.starts_with(b"%PDF-") {
+        let touch_path = cache_path.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            remote_images::touch_file_mtime(&touch_path);
+        })
+        .await;
         Some(bytes)
     } else {
         None
@@ -1190,5 +1220,37 @@ Hello world with $a^2 + b^2 = c^2$.
             .join("pdf")
             .join(format!("singleflight-post-{hash}.pdf"));
         assert!(cached_file.is_file(), "cached PDF file should exist on disk");
+    }
+
+    #[test]
+    fn test_invalidate_all_pdf_cache_and_evict_skips_tmp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pdf_dir = dir.path().join("pdf");
+        let engine = TypstEngine::new(
+            pdf_dir.clone(),
+            dir.path().join("img"),
+            dir.path().join("pkg"),
+            2,
+        )
+        .expect("init TypstEngine");
+
+        let p1 = pdf_dir.join("a.pdf");
+        let p2 = pdf_dir.join("b.pdf");
+        let tmp = pdf_dir.join("c.pdf.tmp.12345");
+        fs::write(&p1, vec![b'1'; 20]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(&p2, vec![b'2'; 20]).unwrap();
+        fs::write(&tmp, vec![b'3'; 20]).unwrap();
+
+        // Evicting down to 25 bytes drops oldest `a.pdf` but keeps `b.pdf` and in-flight `.tmp.`.
+        remote_images::evict_cache_if_needed(&pdf_dir, 30, 25);
+        assert!(!p1.exists(), "oldest pdf should be evicted");
+        assert!(p2.exists(), "newest pdf should remain");
+        assert!(tmp.exists(), "in-flight .tmp. file must not be evicted");
+
+        // invalidate_all_pdf_cache removes remaining `.pdf` files while leaving `.tmp.` alone.
+        engine.invalidate_all_pdf_cache();
+        assert!(!p2.exists(), "invalidate_all_pdf_cache should remove b.pdf");
+        assert!(tmp.exists(), "invalidate_all_pdf_cache must leave .tmp. files");
     }
 }

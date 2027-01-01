@@ -17,6 +17,7 @@ const state = {
   dirty: false,
   lastHash: window.location.hash || '#/posts',
   keydownCleanup: null,
+  shellCleanup: null,
 };
 
 const appEl = document.getElementById('app');
@@ -277,13 +278,14 @@ async function tryLoadCodeMirror() {
   if (cmLoadFailed) return null;
   if (cmModulesPromise) return cmModulesPromise;
   cmModulesPromise = (async () => {
-    const loader = Promise.all([
-      import('https://esm.sh/@codemirror/state@6'),
-      import('https://esm.sh/@codemirror/view@6'),
-      import('https://esm.sh/@codemirror/commands@6'),
-    ]);
-    const [cmState, cmView, cmCommands] = await withTimeout(loader, 3500);
-    return { cmState, cmView, cmCommands };
+    const mod = await import('/static/admin/vendor/cm6-typst.js');
+    return {
+      cmState: mod.cmState,
+      cmView: mod.cmView,
+      cmCommands: mod.cmCommands,
+      bracketMatching: mod.bracketMatching,
+      typstLanguageExtension: mod.typstLanguageExtension,
+    };
   })();
   try {
     return await cmModulesPromise;
@@ -363,6 +365,7 @@ function createTextareaEditor(host, { value, placeholder, onChange, onSave }) {
   ta.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
+      e.stopPropagation();
       onSave?.();
       return;
     }
@@ -471,20 +474,28 @@ function createCodeEditor(host, { value, placeholder, onChange, onSave, enableUp
         const anchor = clamp(sel.start);
         const head = clamp(sel.end);
 
-        const { cmState, cmView, cmCommands } = cm;
+        const { cmState, cmView, cmCommands, bracketMatching, typstLanguageExtension } = cm;
+        const langExts = typstLanguageExtension ? typstLanguageExtension() : [];
         const extensions = [
           cmView.lineNumbers(),
           cmView.highlightActiveLine(),
+          cmView.highlightActiveLineGutter?.(),
+          bracketMatching?.(),
+          ...langExts,
           cmView.EditorView.lineWrapping,
           cmCommands.history(),
-          cmView.keymap.of([
-            {
-              key: 'Mod-s',
-              run: () => {
+          cmView.EditorView.domEventHandlers({
+            keydown(e) {
+              if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                e.preventDefault();
+                e.stopPropagation();
                 onSave?.();
                 return true;
-              },
+              }
+              return false;
             },
+          }),
+          cmView.keymap.of([
             cmCommands.indentWithTab,
             ...cmCommands.defaultKeymap,
             ...cmCommands.historyKeymap,
@@ -503,7 +514,7 @@ function createCodeEditor(host, { value, placeholder, onChange, onSave, enableUp
             },
             '.cm-content': { padding: '12px 0' },
           }),
-        ];
+        ].filter(Boolean);
 
         const docState = cmState.EditorState.create({
           doc: currentValue,
@@ -586,13 +597,33 @@ function navigate(hash) {
 }
 
 function renderShell(activeKey, bodyHtml, { fullscreen = false } = {}) {
+  if (state.shellCleanup) {
+    state.shellCleanup();
+    state.shellCleanup = null;
+  }
+  document.body.classList.remove('admin-drawer-open');
+
+  const sectionTitleMap = {
+    posts: '文章管理',
+    new: '新建文章',
+    template: '全局模板',
+    settings: '站点设置',
+  };
+  const sectionTitle = sectionTitleMap[activeKey] || '管理后台';
+
   appEl.innerHTML = `
     <div class="admin-shell">
-      <aside class="admin-sidebar">
-        <a class="sidebar-brand" href="#/posts">
-          <span class="site-brand-mark" aria-hidden="true">T</span>
-          <span>TyPress</span>
-        </a>
+      <div class="admin-drawer-backdrop" id="admin-drawer-backdrop" aria-hidden="true"></div>
+      <aside class="admin-sidebar" id="admin-sidebar" aria-label="侧边导航">
+        <div class="sidebar-brand-row">
+          <a class="sidebar-brand" href="#/posts">
+            <span class="site-brand-mark" aria-hidden="true">T</span>
+            <span>TyPress</span>
+          </a>
+          <button type="button" class="admin-mobile-menu-btn" id="btn-admin-menu-close" aria-label="关闭菜单">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+          </button>
+        </div>
         <nav class="sidebar-nav" aria-label="后台导航">
           <a class="sidebar-link${activeKey === 'posts' ? ' is-active' : ''}" href="#/posts">文章管理</a>
           <a class="sidebar-link${activeKey === 'new' ? ' is-active' : ''}" href="#/posts/new">新建文章</a>
@@ -609,6 +640,18 @@ function renderShell(activeKey, bodyHtml, { fullscreen = false } = {}) {
         </div>
       </aside>
       <main class="admin-main">
+        <header class="admin-mobile-topbar">
+          <button type="button" class="admin-mobile-menu-btn" id="btn-admin-menu-toggle" aria-label="打开菜单" aria-expanded="false" aria-controls="admin-sidebar">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
+          </button>
+          <a class="admin-mobile-brand" href="#/posts">
+            <span class="site-brand-mark" aria-hidden="true">T</span>
+            <span class="admin-mobile-title">${esc(sectionTitle)}</span>
+          </a>
+          <button type="button" class="admin-mobile-menu-btn" id="btn-admin-theme-mobile" aria-label="切换主题" title="切换主题">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
+          </button>
+        </header>
         <div class="admin-content${fullscreen ? ' is-fullscreen' : ''}" id="admin-view">
           ${bodyHtml}
         </div>
@@ -616,11 +659,59 @@ function renderShell(activeKey, bodyHtml, { fullscreen = false } = {}) {
     </div>
   `;
 
+  const toggleBtn = document.getElementById('btn-admin-menu-toggle');
+  const closeBtn = document.getElementById('btn-admin-menu-close');
+  const backdropEl = document.getElementById('admin-drawer-backdrop');
+  const sidebarEl = document.getElementById('admin-sidebar');
+
+  const setDrawerOpen = (open) => {
+    document.body.classList.toggle('admin-drawer-open', open);
+    toggleBtn?.setAttribute('aria-expanded', open ? 'true' : 'false');
+    backdropEl?.setAttribute('aria-hidden', open ? 'false' : 'true');
+  };
+
+  toggleBtn?.addEventListener('click', () => {
+    setDrawerOpen(!document.body.classList.contains('admin-drawer-open'));
+  });
+  closeBtn?.addEventListener('click', () => setDrawerOpen(false));
+  backdropEl?.addEventListener('click', () => setDrawerOpen(false));
+  sidebarEl?.querySelectorAll('.sidebar-link').forEach((link) => {
+    link.addEventListener('click', () => setDrawerOpen(false));
+  });
+
+  const onShellKey = (e) => {
+    if (e.key === 'Escape' && document.body.classList.contains('admin-drawer-open')) {
+      setDrawerOpen(false);
+    }
+  };
+  const mq = window.matchMedia('(min-width: 901px)');
+  const onMqChange = (e) => {
+    if (e.matches) setDrawerOpen(false);
+  };
+  window.addEventListener('keydown', onShellKey);
+  if (typeof mq.addEventListener === 'function') {
+    mq.addEventListener('change', onMqChange);
+  } else if (typeof mq.addListener === 'function') {
+    mq.addListener(onMqChange);
+  }
+
+  state.shellCleanup = () => {
+    window.removeEventListener('keydown', onShellKey);
+    if (typeof mq.removeEventListener === 'function') {
+      mq.removeEventListener('change', onMqChange);
+    } else if (typeof mq.removeListener === 'function') {
+      mq.removeListener(onMqChange);
+    }
+    document.body.classList.remove('admin-drawer-open');
+  };
+
   document.getElementById('btn-admin-theme')?.addEventListener('click', toggleTheme);
+  document.getElementById('btn-admin-theme-mobile')?.addEventListener('click', toggleTheme);
   document.getElementById('btn-logout')?.addEventListener('click', async () => {
     if (state.dirty && !window.confirm('当前有未保存的更改，确定要离开吗？')) {
       return;
     }
+    setDrawerOpen(false);
     try {
       await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {}
@@ -637,6 +728,11 @@ function renderShell(activeKey, bodyHtml, { fullscreen = false } = {}) {
 
 function renderLogin(errorMsg = '', initialUsername = '') {
   cleanupActiveView();
+  if (state.shellCleanup) {
+    state.shellCleanup();
+    state.shellCleanup = null;
+  }
+  document.body.classList.remove('admin-drawer-open');
   appEl.innerHTML = `
     <div class="login-shell">
       <div class="login-card">
@@ -711,6 +807,7 @@ async function renderPostsView() {
         <p class="view-subtitle">创建、编辑、筛选与发布你的 Typst 博客文章与独立页面。</p>
       </div>
       <div class="view-header-actions">
+        <button type="button" class="btn" id="btn-open-import">导入备份</button>
         <a class="btn" href="/api/admin/export" download>导出备份</a>
         <a class="btn btn-primary" href="#/posts/new">+ 新建文章</a>
       </div>
@@ -747,15 +844,61 @@ async function renderPostsView() {
           </tbody>
         </table>
       </div>
+      <div class="posts-cards" id="posts-cards">
+        <div class="empty-row">加载中…</div>
+      </div>
       <div class="table-footer" id="posts-pagination"></div>
     </div>
+
+    <dialog id="import-backup-dialog" class="admin-modal" aria-label="导入 JSON 备份">
+      <div class="admin-modal-box">
+        <div class="admin-modal-header">
+          <h2 class="admin-modal-title">导入 JSON 备份</h2>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-close-import">关闭</button>
+        </div>
+        <div class="admin-modal-body">
+          <p class="field-hint" style="margin:0 0 12px;">选择通过「导出备份」生成的 JSON 文件（<code>format_version: 1</code>）。默认仅恢复文章并跳过已存在的 slug，图床密钥会自动保留。</p>
+          <div class="field">
+            <label for="import-file-input">备份文件 (.json)</label>
+            <input class="input" id="import-file-input" type="file" accept=".json,application/json">
+          </div>
+          <div id="import-summary-slot"></div>
+          <div class="import-options-grid">
+            <div class="field">
+              <label for="import-mode">冲突处理策略</label>
+              <select class="select" id="import-mode">
+                <option value="skip_existing" selected>跳过已存在 slug（安全）</option>
+                <option value="overwrite">覆盖已存在 slug（自动保存旧版本快照）</option>
+              </select>
+            </div>
+            <label class="checkbox-label">
+              <input type="checkbox" id="import-templates">
+              同时导入并校验全局模板（会生成新的递增版本）
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="import-settings">
+              同时导入站点设置（保留现有图床密钥）
+            </label>
+          </div>
+        </div>
+        <div class="admin-modal-footer">
+          <span class="field-hint" id="import-error-slot" style="color:var(--admin-danger);"></span>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-sm" id="btn-cancel-import">取消</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-submit-import" disabled>开始导入</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
   `);
 
   const tbody = view.querySelector('#posts-tbody');
+  const cardsEl = view.querySelector('#posts-cards');
   const pagEl = view.querySelector('#posts-pagination');
 
   async function loadPosts() {
     tbody.innerHTML = '<tr><td colspan="5" class="empty-row">加载中…</td></tr>';
+    if (cardsEl) cardsEl.innerHTML = '<div class="empty-row">加载中…</div>';
     const params = new URLSearchParams();
     if (q.kind) params.set('kind', q.kind);
     if (q.status) params.set('status', q.status);
@@ -773,8 +916,9 @@ async function renderPostsView() {
 
       if (!items.length) {
         tbody.innerHTML = '<tr><td colspan="5" class="empty-row">没有符合条件的文章。</td></tr>';
+        if (cardsEl) cardsEl.innerHTML = '<div class="empty-row">没有符合条件的文章。</div>';
       } else {
-        tbody.innerHTML = items.map((p) => {
+        const mapped = items.map((p) => {
           const tags = Array.isArray(p.tags)
             ? p.tags.map((t) => (typeof t === 'string' ? t : t.name)).join(', ')
             : '';
@@ -789,7 +933,11 @@ async function renderPostsView() {
             : (p.status === 'published' ? '已发布' : '草稿');
           const publicUrl = getPublicUrl(p.slug, p.kind);
           const slugPath = isPage ? `/${p.slug}` : `/posts/${p.slug}`;
-          return `
+          const updatedAtText = formatDate(p.updated_at || p.published_at || p.created_at);
+          return { p, tags, isPage, isPinned, scheduled, statusClass, statusLabel, publicUrl, slugPath, updatedAtText };
+        });
+
+        tbody.innerHTML = mapped.map(({ p, tags, isPage, isPinned, scheduled, statusClass, statusLabel, publicUrl, slugPath, updatedAtText }) => `
             <tr>
               <td>
                 <div class="post-row-title-line">
@@ -804,7 +952,7 @@ async function renderPostsView() {
                 ${scheduled ? `<div class="status-subtext">${esc(formatDate(p.published_at))}</div>` : ''}
               </td>
               <td>${tags ? esc(tags) : '<span style="color:var(--admin-text-muted)">—</span>'}</td>
-              <td style="font-variant-numeric:tabular-nums;">${esc(formatDate(p.updated_at || p.published_at || p.created_at))}</td>
+              <td style="font-variant-numeric:tabular-nums;">${esc(updatedAtText)}</td>
               <td>
                 <div class="row-actions">
                   <button class="btn btn-sm" type="button" data-edit="${esc(p.id)}">编辑</button>
@@ -815,24 +963,54 @@ async function renderPostsView() {
                 </div>
               </td>
             </tr>
-          `;
-        }).join('');
+          `).join('');
 
-        tbody.querySelectorAll('[data-edit]').forEach((el) => {
-          el.addEventListener('click', () => navigate(`#/posts/${el.getAttribute('data-edit')}`));
-        });
-        tbody.querySelectorAll('[data-delete]').forEach((el) => {
-          el.addEventListener('click', async () => {
-            const id = el.getAttribute('data-delete');
-            const title = el.getAttribute('data-title');
-            if (!window.confirm(`确定要删除《${title}》吗？此操作不可恢复。`)) return;
-            try {
-              await apiFetch(`/api/admin/posts/${encodeURIComponent(id)}`, { method: 'DELETE' });
-              toast('内容已删除', 'success');
-              loadPosts();
-            } catch (err) {
-              toast(`删除失败：${err.message}`, 'error');
-            }
+        if (cardsEl) {
+          cardsEl.innerHTML = mapped.map(({ p, tags, isPage, isPinned, scheduled, statusClass, statusLabel, publicUrl, slugPath, updatedAtText }) => `
+            <article class="post-mobile-card">
+              <div class="post-mobile-card-head">
+                <button type="button" class="post-mobile-card-title" data-edit="${esc(p.id)}">${esc(p.title)}</button>
+                <span class="status-badge ${statusClass}">${statusLabel}</span>
+              </div>
+              <div class="post-mobile-card-slug">${esc(slugPath)}</div>
+              ${isPage || isPinned ? `
+                <div class="post-mobile-card-badges">
+                  ${isPage ? '<span class="mini-badge mini-badge-page">页面</span>' : ''}
+                  ${isPinned ? '<span class="mini-badge mini-badge-pin">置顶</span>' : ''}
+                </div>
+              ` : ''}
+              <div class="post-mobile-card-meta">
+                <span>${esc(scheduled ? `定时：${formatDate(p.published_at)}` : updatedAtText)}</span>
+                ${tags ? `<span>标签：${esc(tags)}</span>` : ''}
+              </div>
+              <div class="post-mobile-card-actions">
+                <button class="btn btn-sm" type="button" data-edit="${esc(p.id)}">编辑</button>
+                ${p.status === 'published' && !scheduled
+                  ? `<a class="btn btn-sm btn-ghost" href="${publicUrl}" target="_blank" rel="noopener">预览</a>`
+                  : ''}
+                <button class="btn btn-sm btn-danger" type="button" data-delete="${esc(p.id)}" data-title="${esc(p.title)}">删除</button>
+              </div>
+            </article>
+          `).join('');
+        }
+
+        [tbody, cardsEl].filter(Boolean).forEach((container) => {
+          container.querySelectorAll('[data-edit]').forEach((el) => {
+            el.addEventListener('click', () => navigate(`#/posts/${el.getAttribute('data-edit')}`));
+          });
+          container.querySelectorAll('[data-delete]').forEach((el) => {
+            el.addEventListener('click', async () => {
+              const id = el.getAttribute('data-delete');
+              const title = el.getAttribute('data-title');
+              if (!window.confirm(`确定要删除《${title}》吗？此操作不可恢复。`)) return;
+              try {
+                await apiFetch(`/api/admin/posts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+                toast('内容已删除', 'success');
+                loadPosts();
+              } catch (err) {
+                toast(`删除失败：${err.message}`, 'error');
+              }
+            });
           });
         });
       }
@@ -849,6 +1027,7 @@ async function renderPostsView() {
     } catch (err) {
       if (err.message !== 'Unauthorized') {
         tbody.innerHTML = `<tr><td colspan="5" class="empty-row" style="color:var(--admin-danger);">加载失败：${esc(err.message)}</td></tr>`;
+        if (cardsEl) cardsEl.innerHTML = `<div class="empty-row" style="color:var(--admin-danger);">加载失败：${esc(err.message)}</div>`;
       }
     }
   }
@@ -867,6 +1046,103 @@ async function renderPostsView() {
   view.querySelector('#filter-apply').addEventListener('click', applyFilter);
   view.querySelector('#filter-q').addEventListener('keydown', (e) => { if (e.key === 'Enter') applyFilter(); });
   view.querySelector('#filter-tag').addEventListener('keydown', (e) => { if (e.key === 'Enter') applyFilter(); });
+
+  const importDialog = view.querySelector('#import-backup-dialog');
+  const importFileInput = view.querySelector('#import-file-input');
+  const importSummarySlot = view.querySelector('#import-summary-slot');
+  const importErrorSlot = view.querySelector('#import-error-slot');
+  const importModeEl = view.querySelector('#import-mode');
+  const importTemplatesEl = view.querySelector('#import-templates');
+  const importSettingsEl = view.querySelector('#import-settings');
+  const submitImportBtn = view.querySelector('#btn-submit-import');
+  let parsedBackup = null;
+
+  const resetImportModal = () => {
+    parsedBackup = null;
+    if (importFileInput) importFileInput.value = '';
+    if (importSummarySlot) importSummarySlot.innerHTML = '';
+    if (importErrorSlot) importErrorSlot.textContent = '';
+    if (importModeEl) importModeEl.value = 'skip_existing';
+    if (importTemplatesEl) importTemplatesEl.checked = false;
+    if (importSettingsEl) importSettingsEl.checked = false;
+    if (submitImportBtn) {
+      submitImportBtn.disabled = true;
+      submitImportBtn.textContent = '开始导入';
+    }
+  };
+
+  view.querySelector('#btn-open-import')?.addEventListener('click', () => {
+    resetImportModal();
+    if (importDialog && typeof importDialog.showModal === 'function' && !importDialog.open) {
+      importDialog.showModal();
+    }
+  });
+  view.querySelector('#btn-close-import')?.addEventListener('click', () => importDialog?.close());
+  view.querySelector('#btn-cancel-import')?.addEventListener('click', () => importDialog?.close());
+  importDialog?.addEventListener('click', (e) => {
+    if (e.target === importDialog) importDialog.close();
+  });
+
+  importFileInput?.addEventListener('change', async () => {
+    parsedBackup = null;
+    if (importSummarySlot) importSummarySlot.innerHTML = '';
+    if (importErrorSlot) importErrorSlot.textContent = '';
+    if (submitImportBtn) submitImportBtn.disabled = true;
+
+    const file = importFileInput.files && importFileInput.files[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const obj = JSON.parse(text);
+      if (!obj || typeof obj !== 'object' || obj.format_version !== 1) {
+        throw new Error('仅支持 format_version: 1 的 TyPress 备份文件');
+      }
+      const postCount = Array.isArray(obj.posts) ? obj.posts.length : 0;
+      const tplCount = Array.isArray(obj.templates) ? obj.templates.length : 0;
+      parsedBackup = obj;
+      if (importSummarySlot) {
+        importSummarySlot.innerHTML = `
+          <div class="import-summary-card">
+            <div><strong>导出时间：</strong>${esc(obj.exported_at ? formatDate(obj.exported_at) : '未知')}</div>
+            <div><strong>包含文章/页面：</strong>${esc(postCount)} 篇</div>
+            <div><strong>包含模板版本：</strong>${esc(tplCount)} 个</div>
+            <div><strong>包含站点设置：</strong>${obj.settings ? '是' : '否'}</div>
+          </div>
+        `;
+      }
+      if (submitImportBtn) submitImportBtn.disabled = false;
+    } catch (err) {
+      if (importErrorSlot) importErrorSlot.textContent = `文件解析失败：${err.message}`;
+    }
+  });
+
+  submitImportBtn?.addEventListener('click', async () => {
+    if (!parsedBackup) return;
+    submitImportBtn.disabled = true;
+    submitImportBtn.textContent = '导入中…';
+    if (importErrorSlot) importErrorSlot.textContent = '';
+    try {
+      const res = await apiFetch('/api/admin/import', {
+        method: 'POST',
+        json: {
+          mode: importModeEl?.value || 'skip_existing',
+          import_templates: Boolean(importTemplatesEl?.checked),
+          import_settings: Boolean(importSettingsEl?.checked),
+          backup: parsedBackup,
+        },
+      });
+      const warnings = Array.isArray(res?.warnings) ? res.warnings : [];
+      const summary = `导入完成：新增 ${res?.created_posts ?? 0}，覆盖 ${res?.updated_posts ?? 0}，跳过 ${res?.skipped_posts ?? 0}${warnings.length ? `（${warnings.length} 条提示）` : ''}`;
+      toast(summary, warnings.length ? 'warning' : 'success', warnings.length ? 6000 : 3500);
+      if (importDialog?.open) importDialog.close();
+      await loadPosts();
+    } catch (err) {
+      if (importErrorSlot) importErrorSlot.textContent = `导入失败：${err.message}`;
+      toast(`导入失败：${err.message}`, 'error');
+      submitImportBtn.disabled = false;
+      submitImportBtn.textContent = '开始导入';
+    }
+  });
 
   await loadPosts();
 }
@@ -892,7 +1168,7 @@ async function renderEditorView(postId = null) {
     title: '',
     slug: '',
     summary: '',
-    source_typ: '= 新文章\n\n在这里开始使用 Typst 写作。\n\n$ E = m c^2 $\n',
+    source_typ: '在这里开始使用 Typst 写作（主标题会自动在网页与 PDF 页首渲染，正文建议从二级标题 `==` 开始）。\n\n== 引言\n\n$ E = m c^2 $\n',
     status: 'draft',
     kind: 'post',
     pinned: false,
@@ -931,56 +1207,68 @@ async function renderEditorView(postId = null) {
   const view = renderShell(postId ? 'posts' : 'new', `
     <div class="editor-topbar">
       <div class="editor-topbar-left">
-        <a class="btn btn-sm btn-ghost" href="#/posts">← 返回列表</a>
-        <strong id="editor-heading">${postId ? (post.kind === 'page' ? '编辑独立页面' : '编辑文章') : '新建文章'}</strong>
-        <span class="editor-save-state" id="save-state"></span>
+        <a class="btn btn-sm btn-ghost editor-back-btn" href="#/posts" aria-label="返回列表">←<span class="hide-sm"> 返回列表</span></a>
+        <strong id="editor-heading" class="hide-sm">${postId ? (post.kind === 'page' ? '编辑独立页面' : '编辑文章') : '新建文章'}</strong>
+        <span class="editor-save-state hide-sm" id="save-state"></span>
       </div>
       <div class="editor-topbar-right">
-        <button type="button" class="btn btn-sm" id="btn-revisions"${postId ? '' : ' hidden'}>历史版本</button>
-        <button type="button" class="btn btn-sm" id="btn-share-preview"${postId ? '' : ' hidden'}>私密分享</button>
-        <button type="button" class="btn btn-sm" id="btn-preview-pdf">预览 PDF</button>
-        ${postId && post.status === 'published' && post.slug
-          ? `<a class="btn btn-sm" id="btn-view-public" href="${getPublicUrl(post.slug, post.kind)}" target="_blank" rel="noopener">查看前台 ↗</a>`
-          : ''}
-        <button type="button" class="btn btn-primary btn-sm" id="btn-save-post">保存 (Ctrl+S)</button>
+        <button type="button" class="btn btn-sm btn-toggle-props editor-mobile-only" id="btn-toggle-props" aria-expanded="false" aria-controls="editor-meta-strip">属性</button>
+        <div class="editor-desktop-actions editor-desktop-only" id="editor-desktop-actions">
+          <button type="button" class="btn btn-sm" id="btn-revisions"${postId ? '' : ' hidden'}>历史版本</button>
+          <button type="button" class="btn btn-sm" id="btn-share-preview"${postId ? '' : ' hidden'}>私密分享</button>
+          <button type="button" class="btn btn-sm" id="btn-preview-pdf">预览 PDF</button>
+          ${postId && post.status === 'published' && post.slug
+            ? `<a class="btn btn-sm" id="btn-view-public" href="${getPublicUrl(post.slug, post.kind)}" target="_blank" rel="noopener">查看前台 ↗</a>`
+            : ''}
+        </div>
+        <div class="editor-more-wrap editor-mobile-only" id="editor-more-wrap">
+          <button type="button" class="btn btn-sm" id="btn-editor-more" aria-expanded="false" aria-haspopup="menu" aria-controls="editor-more-menu">更多 ▾</button>
+          <div class="editor-more-menu" id="editor-more-menu" role="menu" hidden>
+            <button type="button" class="editor-more-item" role="menuitem" id="btn-revisions-mobile"${postId ? '' : ' hidden'}>历史版本</button>
+            <button type="button" class="editor-more-item" role="menuitem" id="btn-share-preview-mobile"${postId ? '' : ' hidden'}>私密分享</button>
+            <button type="button" class="editor-more-item" role="menuitem" id="btn-preview-pdf-mobile">预览 PDF</button>
+            <a class="editor-more-item" role="menuitem" id="btn-view-public-mobile" href="${postId && post.status === 'published' && post.slug ? getPublicUrl(post.slug, post.kind) : '#'}" target="_blank" rel="noopener"${postId && post.status === 'published' && post.slug ? '' : ' hidden'}>查看前台 ↗</a>
+          </div>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-save-post">保存<span class="hide-sm"> (Ctrl+S)</span></button>
       </div>
     </div>
 
     <div id="draft-recovery-slot"></div>
 
-    <div class="editor-meta-strip">
-      <div class="field">
+    <div class="editor-meta-strip" id="editor-meta-strip">
+      <div class="field editor-title-field">
         <label for="post-title">标题</label>
         <input class="input" id="post-title" type="text" placeholder="文章标题" value="${esc(post.title)}">
       </div>
-      <div class="field">
+      <div class="field editor-prop-field field-span-2">
         <label for="post-slug">Slug</label>
         <input class="input" id="post-slug" type="text" placeholder="url-friendly-slug" value="${esc(post.slug)}">
       </div>
-      <div class="field">
+      <div class="field editor-prop-field field-span-2">
         <label for="post-tags">标签（逗号分隔）</label>
         <input class="input" id="post-tags" type="text" placeholder="typst, rust, notes" value="${esc(tagsStr)}">
       </div>
-      <div class="field">
+      <div class="field editor-prop-field">
         <label for="post-kind">类型</label>
         <select class="select" id="post-kind">
           <option value="post"${post.kind !== 'page' ? ' selected' : ''}>文章</option>
           <option value="page"${post.kind === 'page' ? ' selected' : ''}>独立页面</option>
         </select>
       </div>
-      <div class="field">
+      <div class="field editor-prop-field">
         <label for="post-status">状态</label>
         <select class="select" id="post-status">
           <option value="draft"${post.status === 'draft' ? ' selected' : ''}>草稿</option>
           <option value="published"${post.status === 'published' ? ' selected' : ''}>已发布</option>
         </select>
       </div>
-      <div class="field">
+      <div class="field editor-prop-field field-span-2">
         <label for="post-published-at" title="留空使用当前时间；设为未来时间可定时发布">发布时间（可选）</label>
         <input class="input" id="post-published-at" type="datetime-local" value="${esc(toLocalDatetimeInput(post.published_at))}">
       </div>
     </div>
-    <div class="editor-summary-row">
+    <div class="editor-summary-row editor-prop-field">
       <input class="input" id="post-summary" type="text" placeholder="简短摘要（用于首页列表与 RSS 描述）" value="${esc(post.summary || '')}">
       <div class="editor-flags">
         <label class="checkbox-label">
@@ -998,7 +1286,12 @@ async function renderEditorView(postId = null) {
       </div>
     </div>
 
-    <div class="editor-split">
+    <div class="editor-mobile-tabs" role="tablist" aria-label="编辑器视图切换">
+      <button type="button" class="editor-mobile-tab is-active" data-editor-tab="source" role="tab" aria-selected="true">源码</button>
+      <button type="button" class="editor-mobile-tab" data-editor-tab="preview" role="tab" aria-selected="false">预览 <span class="editor-tab-status" id="preview-status-mobile"></span></button>
+    </div>
+
+    <div class="editor-split" id="editor-split" data-mobile-tab="source">
       <section class="editor-pane editor-pane-source">
         <div class="editor-pane-header">
           <span>Typst 源码 · <span id="editor-engine-label">textarea</span></span>
@@ -1017,11 +1310,14 @@ async function renderEditorView(postId = null) {
           <button type="button" class="btn btn-xs" data-insert="math">公式块</button>
           <button type="button" class="btn btn-xs" data-insert="code">代码块</button>
           <button type="button" class="btn btn-xs" data-insert="table">表格</button>
+          <span class="quick-bar-sep editor-mobile-only" aria-hidden="true"></span>
+          <button type="button" class="btn btn-xs editor-mobile-only" id="btn-upload-image-mobile">上传图片</button>
+          <button type="button" class="btn btn-xs editor-mobile-only" id="btn-import-typ-mobile">导入 .typ</button>
         </div>
         <div class="editor-host" id="source-editor-host"></div>
       </section>
 
-      <section class="editor-pane">
+      <section class="editor-pane editor-pane-preview">
         <div class="editor-pane-header">
           <span>实时 HTML 预览</span>
           <span id="preview-status" style="color:var(--admin-text-muted);font-weight:400;">就绪</span>
@@ -1079,12 +1375,20 @@ async function renderEditorView(postId = null) {
   `, { fullscreen: true });
 
   const editorHeadingEl = view.querySelector('#editor-heading');
-  const topbarRightEl = view.querySelector('.editor-topbar-right');
+  const desktopActionsEl = view.querySelector('#editor-desktop-actions');
+  const propsToggleBtnEl = view.querySelector('#btn-toggle-props');
+  const moreWrapEl = view.querySelector('#editor-more-wrap');
+  const moreBtnEl = view.querySelector('#btn-editor-more');
+  const moreMenuEl = view.querySelector('#editor-more-menu');
+  const editorSplitEl = view.querySelector('#editor-split');
   const saveBtnEl = view.querySelector('#btn-save-post');
   const saveStateEl = view.querySelector('#save-state');
   const draftRecoverySlot = view.querySelector('#draft-recovery-slot');
   const revisionsBtnEl = view.querySelector('#btn-revisions');
+  const revisionsBtnMobileEl = view.querySelector('#btn-revisions-mobile');
   const shareBtnEl = view.querySelector('#btn-share-preview');
+  const shareBtnMobileEl = view.querySelector('#btn-share-preview-mobile');
+  const viewPublicMobileEl = view.querySelector('#btn-view-public-mobile');
   const titleEl = view.querySelector('#post-title');
   const slugEl = view.querySelector('#post-slug');
   const tagsEl = view.querySelector('#post-tags');
@@ -1097,6 +1401,7 @@ async function renderEditorView(postId = null) {
   const allowSourceEl = view.querySelector('#post-allow-source');
   const previewOutEl = view.querySelector('#preview-output');
   const previewStatusEl = view.querySelector('#preview-status');
+  const previewStatusMobileEl = view.querySelector('#preview-status-mobile');
   const diagBarEl = view.querySelector('#diagnostics-bar');
   const uploadStatusEl = view.querySelector('#upload-status');
   const engineLabelEl = view.querySelector('#editor-engine-label');
@@ -1106,6 +1411,16 @@ async function renderEditorView(postId = null) {
   const shareDialog = view.querySelector('#share-dialog');
   const shareNewSlot = view.querySelector('#share-new-link-slot');
   const shareTokensSlot = view.querySelector('#share-tokens-slot');
+
+  function setEditorMobileTab(tab) {
+    const nextTab = tab === 'preview' ? 'preview' : 'source';
+    if (editorSplitEl) editorSplitEl.dataset.mobileTab = nextTab;
+    view.querySelectorAll('[data-editor-tab]').forEach((b) => {
+      const isAct = b.getAttribute('data-editor-tab') === nextTab;
+      b.classList.toggle('is-active', isAct);
+      b.setAttribute('aria-selected', isAct ? 'true' : 'false');
+    });
+  }
 
   let publishedAtTouched = false;
   let slugTouched = Boolean(postId || post.slug);
@@ -1130,6 +1445,13 @@ async function renderEditorView(postId = null) {
         slug: slugEl.value,
         summary: summaryEl.value,
         tags: tagsEl.value,
+        kind: kindEl.value === 'page' ? 'page' : 'post',
+        status: statusEl.value,
+        pinned: pinnedEl.checked,
+        allow_pdf: allowPdfEl.checked,
+        allow_source: allowSourceEl.checked,
+        published_at_local: publishedAtEl.value,
+        published_at_touched: publishedAtTouched,
         source_typ: state.editorInstance ? state.editorInstance.getValue() : post.source_typ,
         savedAt: new Date().toISOString(),
       };
@@ -1147,19 +1469,29 @@ async function renderEditorView(postId = null) {
     const shouldShow = Boolean(state.editingPostId && slug && status === 'published');
     if (shouldShow) {
       const href = getPublicUrl(slug, kind);
-      if (!link) {
+      if (!link && desktopActionsEl) {
         link = document.createElement('a');
         link.id = 'btn-view-public';
         link.className = 'btn btn-sm';
         link.target = '_blank';
         link.rel = 'noopener';
         link.textContent = '查看前台 ↗';
-        topbarRightEl.insertBefore(link, saveBtnEl);
+        desktopActionsEl.appendChild(link);
       }
-      link.href = href;
-      link.hidden = false;
-    } else if (link) {
-      link.remove();
+      if (link) {
+        link.href = href;
+        link.hidden = false;
+      }
+      if (viewPublicMobileEl) {
+        viewPublicMobileEl.href = href;
+        viewPublicMobileEl.hidden = false;
+      }
+    } else {
+      if (link) link.remove();
+      if (viewPublicMobileEl) {
+        viewPublicMobileEl.href = '#';
+        viewPublicMobileEl.hidden = true;
+      }
     }
   }
 
@@ -1251,6 +1583,7 @@ async function renderEditorView(postId = null) {
       const jump = () => {
         const line = parseInt(itemEl.getAttribute('data-jump-line'), 10);
         const col = parseInt(itemEl.getAttribute('data-jump-col'), 10) || 1;
+        setEditorMobileTab('source');
         if (!Number.isNaN(line) && state.editorInstance?.jumpTo) {
           state.editorInstance.jumpTo(line, col);
         }
@@ -1270,6 +1603,7 @@ async function renderEditorView(postId = null) {
     const seq = ++previewSeq;
     const source_typ = state.editorInstance ? state.editorInstance.getValue() : post.source_typ;
     previewStatusEl.textContent = '编译中…';
+    if (previewStatusMobileEl) previewStatusMobileEl.textContent = '· 编译中';
     try {
       const data = await apiFetch('/api/admin/preview', {
         method: 'POST',
@@ -1291,9 +1625,13 @@ async function renderEditorView(postId = null) {
       }
       renderDiagnostics(data.diagnostics || [], data.ok !== false);
       previewStatusEl.textContent = data.ok === false ? '有编译错误' : '已更新';
+      if (previewStatusMobileEl) {
+        previewStatusMobileEl.textContent = data.ok === false ? '· 有错误' : '';
+      }
     } catch (err) {
       if (seq !== previewSeq || !previewOutEl.isConnected) return;
       previewStatusEl.textContent = '预览失败';
+      if (previewStatusMobileEl) previewStatusMobileEl.textContent = '· 失败';
       renderDiagnostics([{ severity: 'error', file: 'post.typ', line: 1, column: 1, message: err.message, hints: [] }], false);
     }
   }
@@ -1303,7 +1641,10 @@ async function renderEditorView(postId = null) {
     state.previewTimer = window.setTimeout(runPreview, 300);
   }
 
+  let isSaving = false;
+
   async function savePost() {
+    if (isSaving) return;
     const title = titleEl.value.trim();
     if (!title) {
       toast('请填写文章标题', 'error');
@@ -1328,6 +1669,7 @@ async function renderEditorView(postId = null) {
       tags,
     };
 
+    isSaving = true;
     saveBtnEl.disabled = true;
     saveStateEl.textContent = '保存中…';
     try {
@@ -1355,7 +1697,9 @@ async function renderEditorView(postId = null) {
           editorHeadingEl.textContent = kind === 'page' ? '编辑独立页面' : '编辑文章';
         }
         if (revisionsBtnEl) revisionsBtnEl.hidden = false;
+        if (revisionsBtnMobileEl) revisionsBtnMobileEl.hidden = false;
         if (shareBtnEl) shareBtnEl.hidden = false;
+        if (shareBtnMobileEl) shareBtnMobileEl.hidden = false;
       }
       const resolvedSlug = (savedPost && typeof savedPost.slug === 'string' && savedPost.slug)
         ? savedPost.slug
@@ -1398,14 +1742,115 @@ async function renderEditorView(postId = null) {
         renderDiagnostics(err.data.diagnostics, false);
       }
     } finally {
+      isSaving = false;
       saveBtnEl.disabled = false;
     }
   }
 
+  function computeLineDiff(oldText, newText) {
+    const oldLines = String(oldText ?? '').replace(/\r\n/g, '\n').split('\n');
+    const newLines = String(newText ?? '').replace(/\r\n/g, '\n').split('\n');
+    if (oldLines.length === newLines.length && oldLines.every((l, i) => l === newLines[i])) {
+      return { ops: [], added: 0, removed: 0, identical: true };
+    }
+
+    let prefix = 0;
+    const minLen = Math.min(oldLines.length, newLines.length);
+    while (prefix < minLen && oldLines[prefix] === newLines[prefix]) {
+      prefix += 1;
+    }
+    let suffix = 0;
+    while (
+      suffix < minLen - prefix &&
+      oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+    ) {
+      suffix += 1;
+    }
+
+    const midOld = oldLines.slice(prefix, oldLines.length - suffix);
+    const midNew = newLines.slice(prefix, newLines.length - suffix);
+    const m = midOld.length;
+    const n = midNew.length;
+
+    const ops = [];
+    for (let i = 0; i < prefix; i++) {
+      ops.push({ type: 'ctx', text: oldLines[i], oldNo: i + 1, newNo: i + 1 });
+    }
+
+    let added = 0;
+    let removed = 0;
+    if (m * n <= 1000000) {
+      const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+      for (let i = m - 1; i >= 0; i--) {
+        for (let j = n - 1; j >= 0; j--) {
+          if (midOld[i] === midNew[j]) {
+            dp[i][j] = dp[i + 1][j + 1] + 1;
+          } else {
+            dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+          }
+        }
+      }
+      let i = 0;
+      let j = 0;
+      while (i < m && j < n) {
+        if (midOld[i] === midNew[j]) {
+          ops.push({ type: 'ctx', text: midOld[i], oldNo: prefix + i + 1, newNo: prefix + j + 1 });
+          i += 1;
+          j += 1;
+        } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+          ops.push({ type: 'del', text: midOld[i], oldNo: prefix + i + 1, newNo: null });
+          removed += 1;
+          i += 1;
+        } else {
+          ops.push({ type: 'add', text: midNew[j], oldNo: null, newNo: prefix + j + 1 });
+          added += 1;
+          j += 1;
+        }
+      }
+      while (i < m) {
+        ops.push({ type: 'del', text: midOld[i], oldNo: prefix + i + 1, newNo: null });
+        removed += 1;
+        i += 1;
+      }
+      while (j < n) {
+        ops.push({ type: 'add', text: midNew[j], oldNo: null, newNo: prefix + j + 1 });
+        added += 1;
+        j += 1;
+      }
+    } else {
+      for (let i = 0; i < m; i++) {
+        ops.push({ type: 'del', text: midOld[i], oldNo: prefix + i + 1, newNo: null });
+        removed += 1;
+      }
+      for (let j = 0; j < n; j++) {
+        ops.push({ type: 'add', text: midNew[j], oldNo: null, newNo: prefix + j + 1 });
+        added += 1;
+      }
+    }
+
+    const oldTailStart = oldLines.length - suffix;
+    const newTailStart = newLines.length - suffix;
+    for (let k = 0; k < suffix; k++) {
+      ops.push({
+        type: 'ctx',
+        text: oldLines[oldTailStart + k],
+        oldNo: oldTailStart + k + 1,
+        newNo: newTailStart + k + 1,
+      });
+    }
+
+    return { ops, added, removed, identical: false };
+  }
+
   async function previewPdf() {
-    const btn = view.querySelector('#btn-preview-pdf');
-    btn.disabled = true;
-    btn.textContent = '生成 PDF…';
+    const btns = [
+      view.querySelector('#btn-preview-pdf'),
+      view.querySelector('#btn-preview-pdf-mobile'),
+    ].filter(Boolean);
+    btns.forEach((b) => {
+      b.disabled = true;
+      b.textContent = '生成 PDF…';
+    });
     try {
       const blob = await apiFetch('/api/admin/preview/pdf', {
         method: 'POST',
@@ -1425,8 +1870,10 @@ async function renderEditorView(postId = null) {
     } catch (err) {
       toast(`PDF 预览失败：${err.message}`, 'error');
     } finally {
-      btn.disabled = false;
-      btn.textContent = '预览 PDF';
+      btns.forEach((b) => {
+        b.disabled = false;
+        b.textContent = '预览 PDF';
+      });
     }
   }
 
@@ -1468,17 +1915,56 @@ async function renderEditorView(postId = null) {
         detailPane.innerHTML = '<div class="empty-row">正在加载版本详情…</div>';
         try {
           const rev = await apiFetch(`/api/admin/posts/${encodeURIComponent(state.editingPostId)}/revisions/${encodeURIComponent(revId)}`);
+          const currentSource = state.editorInstance ? state.editorInstance.getValue() : post.source_typ;
+          const diff = computeLineDiff(rev.source_typ || '', currentSource || '');
+          const metaDiffs = [];
+          if ((rev.title || '') !== titleEl.value.trim()) metaDiffs.push('标题已变更');
+          if ((rev.summary || '') !== summaryEl.value.trim()) metaDiffs.push('摘要已变更');
+          if ((rev.status || '') !== statusEl.value) metaDiffs.push(`状态：${rev.status} → ${statusEl.value}`);
+          const defaultMode = diff.identical ? 'source' : 'diff';
+          const diffHtml = diff.identical
+            ? '<div class="diff-empty-notice">此历史版本正文与当前编辑器内容完全一致。</div>'
+            : diff.ops.map((op) => {
+              const cls = op.type === 'add' ? 'diff-add' : (op.type === 'del' ? 'diff-del' : 'diff-ctx');
+              const sign = op.type === 'add' ? '+' : (op.type === 'del' ? '-' : ' ');
+              return `<div class="diff-line ${cls}"><span class="diff-lineno diff-lineno-old">${op.oldNo ?? ''}</span><span class="diff-lineno diff-lineno-new">${op.newNo ?? ''}</span><span class="diff-lineno diff-lineno-single">${op.newNo ?? op.oldNo ?? ''}</span><span class="diff-sign">${sign}</span><span class="diff-text">${esc(op.text)}</span></div>`;
+            }).join('');
+
           detailPane.innerHTML = `
             <div class="revision-preview-meta">
               <div>
                 <strong>#${esc(rev.id)} · ${esc(rev.title)}</strong>
                 <div class="field-hint">Slug: ${esc(rev.slug)} · 状态: ${esc(rev.status)} · ${esc(formatDate(rev.created_at))}</div>
                 ${rev.summary ? `<div class="field-hint">摘要: ${esc(rev.summary)}</div>` : ''}
+                ${metaDiffs.length ? `<div class="revision-meta-badges">${metaDiffs.map((m) => `<span class="mini-badge mini-badge-page">${esc(m)}</span>`).join('')}</div>` : ''}
               </div>
               <button type="button" class="btn btn-primary btn-sm" id="btn-restore-revision" data-rev-id="${esc(rev.id)}">恢复此版本</button>
             </div>
-            <pre class="revision-source-pre">${esc(rev.source_typ || '')}</pre>
+            <div class="revision-toolbar">
+              <div class="revision-mode-tabs" role="tablist" aria-label="历史版本视图">
+                <button type="button" class="revision-mode-tab${defaultMode === 'diff' ? ' is-active' : ''}" data-rev-tab="diff">与当前对比 (Diff)</button>
+                <button type="button" class="revision-mode-tab${defaultMode === 'source' ? ' is-active' : ''}" data-rev-tab="source">完整源码</button>
+              </div>
+              <div class="diff-stats">
+                <span class="diff-stat-add">+${esc(diff.added)}</span>
+                <span class="diff-stat-del">-${esc(diff.removed)}</span>
+                <span class="field-hint">行</span>
+              </div>
+            </div>
+            <div class="revision-diff-wrap" id="rev-panel-diff"${defaultMode === 'diff' ? '' : ' hidden'}>${diffHtml}</div>
+            <pre class="revision-source-pre" id="rev-panel-source"${defaultMode === 'source' ? '' : ' hidden'}>${esc(rev.source_typ || '')}</pre>
           `;
+
+          const diffPanel = detailPane.querySelector('#rev-panel-diff');
+          const sourcePanel = detailPane.querySelector('#rev-panel-source');
+          detailPane.querySelectorAll('[data-rev-tab]').forEach((tabBtn) => {
+            tabBtn.addEventListener('click', () => {
+              const mode = tabBtn.getAttribute('data-rev-tab');
+              detailPane.querySelectorAll('[data-rev-tab]').forEach((b) => b.classList.toggle('is-active', b === tabBtn));
+              if (diffPanel) diffPanel.hidden = mode !== 'diff';
+              if (sourcePanel) sourcePanel.hidden = mode !== 'source';
+            });
+          });
 
           detailPane.querySelector('#btn-restore-revision')?.addEventListener('click', async (e) => {
             const btn = e.currentTarget;
@@ -1594,7 +2080,50 @@ async function renderEditorView(postId = null) {
     await refreshShareTokens();
   }
 
+  const closeMoreMenu = () => {
+    if (!moreMenuEl || moreMenuEl.hidden) return;
+    moreMenuEl.hidden = true;
+    moreBtnEl?.setAttribute('aria-expanded', 'false');
+  };
+
+  moreBtnEl?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!moreMenuEl) return;
+    const willOpen = moreMenuEl.hidden;
+    moreMenuEl.hidden = !willOpen;
+    moreBtnEl.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  });
+
+  moreMenuEl?.querySelectorAll('.editor-more-item').forEach((item) => {
+    item.addEventListener('click', closeMoreMenu);
+  });
+
+  const onDocClick = (e) => {
+    if (moreWrapEl && !moreWrapEl.contains(e.target)) {
+      closeMoreMenu();
+    }
+  };
+  document.addEventListener('click', onDocClick);
+
+  propsToggleBtnEl?.addEventListener('click', () => {
+    const willOpen = !view.classList.contains('is-props-open');
+    view.classList.toggle('is-props-open', willOpen);
+    propsToggleBtnEl.classList.toggle('is-active', willOpen);
+    propsToggleBtnEl.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  });
+
+  view.querySelectorAll('[data-editor-tab]').forEach((tabBtn) => {
+    tabBtn.addEventListener('click', () => {
+      const target = tabBtn.getAttribute('data-editor-tab');
+      setEditorMobileTab(target);
+      if (target === 'preview') {
+        runPreview();
+      }
+    });
+  });
+
   revisionsBtnEl?.addEventListener('click', openRevisionsModal);
+  revisionsBtnMobileEl?.addEventListener('click', openRevisionsModal);
   view.querySelector('#btn-close-revisions')?.addEventListener('click', () => {
     if (revisionsDialog?.open) revisionsDialog.close();
   });
@@ -1603,6 +2132,7 @@ async function renderEditorView(postId = null) {
   });
 
   shareBtnEl?.addEventListener('click', openShareModal);
+  shareBtnMobileEl?.addEventListener('click', openShareModal);
   view.querySelector('#btn-close-share')?.addEventListener('click', () => {
     if (shareDialog?.open) shareDialog.close();
   });
@@ -1670,7 +2200,8 @@ async function renderEditorView(postId = null) {
   });
 
   saveBtnEl.addEventListener('click', savePost);
-  view.querySelector('#btn-preview-pdf').addEventListener('click', previewPdf);
+  view.querySelector('#btn-preview-pdf')?.addEventListener('click', previewPdf);
+  view.querySelector('#btn-preview-pdf-mobile')?.addEventListener('click', previewPdf);
 
   // Quick-insert snippets
   view.querySelectorAll('[data-insert]').forEach((btn) => {
@@ -1686,6 +2217,7 @@ async function renderEditorView(postId = null) {
   // Import local .typ file
   const typFileInput = view.querySelector('#typ-file-input');
   view.querySelector('#btn-import-typ')?.addEventListener('click', () => typFileInput?.click());
+  view.querySelector('#btn-import-typ-mobile')?.addEventListener('click', () => typFileInput?.click());
   typFileInput?.addEventListener('change', async () => {
     const file = typFileInput.files && typFileInput.files[0];
     typFileInput.value = '';
@@ -1716,8 +2248,9 @@ async function renderEditorView(postId = null) {
   });
 
   const fileInput = view.querySelector('#image-file-input');
-  view.querySelector('#btn-upload-image').addEventListener('click', () => fileInput.click());
-  fileInput.addEventListener('change', () => {
+  view.querySelector('#btn-upload-image')?.addEventListener('click', () => fileInput?.click());
+  view.querySelector('#btn-upload-image-mobile')?.addEventListener('click', () => fileInput?.click());
+  fileInput?.addEventListener('change', () => {
     const files = Array.from(fileInput.files || []);
     if (files.length && state.editorInstance?.uploadFiles) {
       state.editorInstance.uploadFiles(files);
@@ -1729,10 +2262,15 @@ async function renderEditorView(postId = null) {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
       savePost();
+    } else if (e.key === 'Escape') {
+      closeMoreMenu();
     }
   };
   window.addEventListener('keydown', onGlobalKey);
-  state.keydownCleanup = () => window.removeEventListener('keydown', onGlobalKey);
+  state.keydownCleanup = () => {
+    window.removeEventListener('keydown', onGlobalKey);
+    document.removeEventListener('click', onDocClick);
+  };
 
   // Initialize editor synchronously (textarea immediately, upgrades to CM6 in background)
   state.editorInstance = createCodeEditor(sourceHost, {
@@ -1758,11 +2296,18 @@ async function renderEditorView(postId = null) {
     const rawDraft = localStorage.getItem(getDraftKey(postId));
     if (rawDraft) {
       const draft = JSON.parse(rawDraft);
+      const initialPublishedLocal = toLocalDatetimeInput(post.published_at);
       const differs = draft && typeof draft === 'object' && (
         (typeof draft.title === 'string' && draft.title !== post.title) ||
         (typeof draft.slug === 'string' && draft.slug !== post.slug) ||
         (typeof draft.summary === 'string' && draft.summary !== (post.summary || '')) ||
         (typeof draft.tags === 'string' && draft.tags !== tagsStr) ||
+        (typeof draft.kind === 'string' && draft.kind !== post.kind) ||
+        (typeof draft.status === 'string' && draft.status !== post.status) ||
+        (typeof draft.pinned === 'boolean' && draft.pinned !== Boolean(post.pinned)) ||
+        (typeof draft.allow_pdf === 'boolean' && draft.allow_pdf !== Boolean(post.allow_pdf)) ||
+        (typeof draft.allow_source === 'boolean' && draft.allow_source !== Boolean(post.allow_source)) ||
+        (typeof draft.published_at_local === 'string' && draft.published_at_local !== initialPublishedLocal) ||
         (typeof draft.source_typ === 'string' && draft.source_typ !== post.source_typ)
       );
       if (differs && draftRecoverySlot) {
@@ -1784,6 +2329,20 @@ async function renderEditorView(postId = null) {
           }
           if (typeof draft.summary === 'string') summaryEl.value = draft.summary;
           if (typeof draft.tags === 'string') tagsEl.value = draft.tags;
+          if (draft.kind === 'page' || draft.kind === 'post') {
+            kindEl.value = draft.kind;
+            if (editorHeadingEl && state.editingPostId) {
+              editorHeadingEl.textContent = draft.kind === 'page' ? '编辑独立页面' : '编辑文章';
+            }
+          }
+          if (draft.status === 'draft' || draft.status === 'published') statusEl.value = draft.status;
+          if (typeof draft.pinned === 'boolean') pinnedEl.checked = draft.pinned;
+          if (typeof draft.allow_pdf === 'boolean') allowPdfEl.checked = draft.allow_pdf;
+          if (typeof draft.allow_source === 'boolean') allowSourceEl.checked = draft.allow_source;
+          if (typeof draft.published_at_local === 'string') {
+            publishedAtEl.value = draft.published_at_local;
+            publishedAtTouched = Boolean(draft.published_at_touched);
+          }
           if (typeof draft.source_typ === 'string' && state.editorInstance) {
             state.editorInstance.setValue(draft.source_typ);
           }
@@ -1877,14 +2436,18 @@ async function renderTemplateView() {
             </div>
             <button type="button" class="btn btn-sm" id="btn-load-default-tpl">载入最新默认模板</button>
           </div>
-          <div class="template-editors">
-            <div class="field">
+          <div class="template-mobile-tabs" role="tablist" aria-label="模板编辑切换">
+            <button type="button" class="editor-mobile-tab is-active" data-tpl-tab-btn="typst" role="tab" aria-selected="true">Typst 模板</button>
+            <button type="button" class="editor-mobile-tab" data-tpl-tab-btn="css" role="tab" aria-selected="false">自定义 CSS</button>
+          </div>
+          <div class="template-editors" id="template-editors" data-tpl-tab="typst">
+            <div class="field" data-tpl-pane="typst">
               <label for="tpl-typst-code">全局 Typst 模板 (<code>/template.typ</code>)</label>
               <div class="template-code-box">
                 <textarea class="textarea textarea-mono" id="tpl-typst-code" spellcheck="false">${esc(active.typst_code || '')}</textarea>
               </div>
             </div>
-            <div class="field">
+            <div class="field" data-tpl-pane="css">
               <label for="tpl-custom-css">前台自定义 CSS</label>
               <div class="template-code-box">
                 <textarea class="textarea textarea-mono" id="tpl-custom-css" spellcheck="false">${esc(active.custom_css || '')}</textarea>
@@ -1926,6 +2489,19 @@ async function renderTemplateView() {
       const noteEl = bodyEl.querySelector('#tpl-note');
       const recompileEl = bodyEl.querySelector('#tpl-recompile');
       const diagEl = bodyEl.querySelector('#tpl-diagnostics');
+      const tplEditorsEl = bodyEl.querySelector('#template-editors');
+
+      bodyEl.querySelectorAll('[data-tpl-tab-btn]').forEach((tabBtn) => {
+        tabBtn.addEventListener('click', () => {
+          const target = tabBtn.getAttribute('data-tpl-tab-btn');
+          if (tplEditorsEl) tplEditorsEl.dataset.tplTab = target;
+          bodyEl.querySelectorAll('[data-tpl-tab-btn]').forEach((b) => {
+            const activeTab = b === tabBtn;
+            b.classList.toggle('is-active', activeTab);
+            b.setAttribute('aria-selected', activeTab ? 'true' : 'false');
+          });
+        });
+      });
 
       bodyEl.querySelector('#btn-load-default-tpl')?.addEventListener('click', async (e) => {
         if (!window.confirm('将用系统内置的最新默认 Typst 模板与自定义 CSS 替换当前编辑框内容（尚未保存，你可以检查后再保存新版本）。是否继续？')) {

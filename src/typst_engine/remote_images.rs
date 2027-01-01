@@ -328,7 +328,11 @@ pub async fn fetch_remote_images(
                 files.insert(vpath, bytes);
             }
             Ok((url, Err(reason))) => {
-                tracing::warn!(url = %url, reason = %reason, "skipping remote image for PDF");
+                if allowed_hosts.is_empty() {
+                    tracing::debug!(url = %url, reason = %reason, "skipping remote image for PDF probe");
+                } else {
+                    tracing::warn!(url = %url, reason = %reason, "skipping remote image for PDF");
+                }
             }
             Err(err) => {
                 tracing::warn!(error = %err, "remote image fetch task failed");
@@ -638,7 +642,7 @@ fn load_from_cache(dir: &Path, hash: &str) -> Option<(String, Vec<u8>)> {
     None
 }
 
-fn touch_file_mtime(path: &Path) {
+pub(crate) fn touch_file_mtime(path: &Path) {
     if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
         let _ = file.set_modified(SystemTime::now());
     }
@@ -665,8 +669,8 @@ fn save_to_cache(dir: &Path, hash: &str, ext: &str, data: &[u8]) -> std::io::Res
     Ok(())
 }
 
-/// Evict least-recently-modified cached image files when total cache size exceeds `max_bytes`,
-/// reducing total size down to `target_bytes`.
+/// Evict least-recently-modified cached files when total cache size exceeds `max_bytes`,
+/// reducing total size down to `target_bytes`. Skips in-flight `.tmp.` files.
 pub fn evict_cache_if_needed(dir: &Path, max_bytes: u64, target_bytes: u64) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -677,6 +681,13 @@ pub fn evict_cache_if_needed(dir: &Path, max_bytes: u64, target_bytes: u64) {
 
     for entry in entries.flatten() {
         let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.contains(".tmp."))
+        {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else {
             continue;
         };

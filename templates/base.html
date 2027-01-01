@@ -2,7 +2,7 @@
 <html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>{% if page_title.is_empty() %}{{ site_title }}{% else %}{{ page_title }} · {{ site_title }}{% endif %}</title>
   <meta name="description" content="{{ meta_description }}">
   <meta name="author" content="{{ author_name }}">
@@ -41,33 +41,58 @@
         </span>
       </a>
       <nav class="site-nav" aria-label="主导航">
-        <a href="/" class="nav-link{% if active_nav == "home" %} is-active{% endif %}">文章</a>
-        <a href="/archives" class="nav-link{% if active_nav == "archives" %} is-active{% endif %}">归档</a>
-        <a href="/tags" class="nav-link{% if active_nav == "tags" %} is-active{% endif %}">标签</a>
-        {% for np in nav_pages %}
-        <a href="/{{ np.slug }}" class="nav-link{% if active_nav.starts_with("page:") && active_nav.ends_with(np.slug.as_str()) && active_nav.len() == (np.slug.len() + 5) %} is-active{% endif %}">{{ np.title }}</a>
-        {% endfor %}
-        <a href="/rss.xml" class="nav-link nav-link-subtle" title="RSS 订阅">RSS</a>
-        <button type="button" id="search-trigger" class="search-trigger" aria-label="搜索文章" title="搜索 (⌘K / Ctrl+K)">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="11" cy="11" r="8"></circle>
-            <path d="m21 21-4.35-4.35"></path>
-          </svg>
-          <span class="search-trigger-label">搜索</span>
-          <kbd class="search-trigger-kbd" id="search-trigger-kbd">⌘K</kbd>
-        </button>
-        <button type="button" id="theme-toggle" class="theme-toggle" aria-label="切换浅色或深色主题" title="切换主题">
-          <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="4"></circle>
-            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
-          </svg>
-          <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
-          </svg>
-        </button>
+        <div class="site-nav-links">
+          <a href="/" class="nav-link{% if active_nav == "home" %} is-active{% endif %}">文章</a>
+          <a href="/archives" class="nav-link{% if active_nav == "archives" %} is-active{% endif %}">归档</a>
+          <a href="/tags" class="nav-link{% if active_nav == "tags" %} is-active{% endif %}">标签</a>
+          {% for np in nav_pages %}
+          <a href="/{{ np.slug }}" class="nav-link{% if active_nav.starts_with("page:") && active_nav.ends_with(np.slug.as_str()) && active_nav.len() == (np.slug.len() + 5) %} is-active{% endif %}">{{ np.title }}</a>
+          {% endfor %}
+          <a href="/rss.xml" class="nav-link nav-link-subtle" title="RSS 订阅">RSS</a>
+        </div>
+        <div class="site-header-actions">
+          <button type="button" id="search-trigger" class="search-trigger" aria-label="搜索文章" title="搜索 (⌘K / Ctrl+K)">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"></circle>
+              <path d="m21 21-4.35-4.35"></path>
+            </svg>
+            <span class="search-trigger-label">搜索</span>
+            <kbd class="search-trigger-kbd" id="search-trigger-kbd">⌘K</kbd>
+          </button>
+          <button type="button" id="theme-toggle" class="theme-toggle" aria-label="切换浅色或深色主题" title="切换主题">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </button>
+          <button type="button" id="mobile-nav-toggle" class="mobile-nav-toggle" aria-label="打开导航菜单" aria-controls="mobile-nav-panel" aria-expanded="false">
+            <svg class="icon-menu" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="4" y1="6" x2="20" y2="6"></line>
+              <line x1="4" y1="12" x2="20" y2="12"></line>
+              <line x1="4" y1="18" x2="20" y2="18"></line>
+            </svg>
+            <svg class="icon-close" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </div>
       </nav>
     </div>
   </header>
+  <div id="mobile-nav-backdrop" class="mobile-nav-backdrop" hidden></div>
+  <nav id="mobile-nav-panel" class="mobile-nav-panel" aria-label="移动端导航" hidden>
+    <a href="/" class="mobile-nav-link{% if active_nav == "home" %} is-active{% endif %}">文章</a>
+    <a href="/archives" class="mobile-nav-link{% if active_nav == "archives" %} is-active{% endif %}">归档</a>
+    <a href="/tags" class="mobile-nav-link{% if active_nav == "tags" %} is-active{% endif %}">标签</a>
+    {% for np in nav_pages %}
+    <a href="/{{ np.slug }}" class="mobile-nav-link{% if active_nav.starts_with("page:") && active_nav.ends_with(np.slug.as_str()) && active_nav.len() == (np.slug.len() + 5) %} is-active{% endif %}">{{ np.title }}</a>
+    {% endfor %}
+    <a href="/rss.xml" class="mobile-nav-link">RSS 订阅</a>
+  </nav>
 
   <main class="site-main">
     {% block content %}{% endblock %}
@@ -330,6 +355,54 @@
           }
         }
       });
+    })();
+
+    (function () {
+      var toggle = document.getElementById('mobile-nav-toggle');
+      var panel = document.getElementById('mobile-nav-panel');
+      var backdrop = document.getElementById('mobile-nav-backdrop');
+      if (!toggle || !panel || !backdrop) return;
+
+      function setOpen(open) {
+        panel.hidden = !open;
+        backdrop.hidden = !open;
+        toggle.classList.toggle('is-open', open);
+        toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+        toggle.setAttribute('aria-label', open ? '关闭导航菜单' : '打开导航菜单');
+        document.body.classList.toggle('mobile-nav-open', open);
+      }
+
+      toggle.addEventListener('click', function () {
+        setOpen(panel.hidden);
+      });
+
+      backdrop.addEventListener('click', function () {
+        setOpen(false);
+      });
+
+      panel.addEventListener('click', function (e) {
+        if (e.target && e.target.closest && e.target.closest('.mobile-nav-link')) {
+          setOpen(false);
+        }
+      });
+
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && !panel.hidden) {
+          setOpen(false);
+        }
+      });
+
+      if (window.matchMedia) {
+        var mq = window.matchMedia('(min-width: 641px)');
+        var onMqChange = function (e) {
+          if (e.matches && !panel.hidden) setOpen(false);
+        };
+        if (typeof mq.addEventListener === 'function') {
+          mq.addEventListener('change', onMqChange);
+        } else if (typeof mq.addListener === 'function') {
+          mq.addListener(onMqChange);
+        }
+      }
     })();
   </script>
   {% block scripts %}{% endblock %}

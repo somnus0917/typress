@@ -17,6 +17,7 @@ pub struct Config {
     pub cf_imgbed_base_url: String,
     pub cf_imgbed_auth_code: Option<String>,
     pub cf_imgbed_api_token: Option<String>,
+    pub trust_proxy_headers: bool,
 }
 
 impl Config {
@@ -34,6 +35,10 @@ impl Config {
         let cookie_secure = env_non_empty("COOKIE_SECURE")
             .map(|v| parse_bool(&v))
             .unwrap_or(false);
+
+        let trust_proxy_headers = env_non_empty("TRUST_PROXY_HEADERS")
+            .map(|v| parse_bool(&v))
+            .unwrap_or(true);
 
         let session_ttl_hours = match env_non_empty("SESSION_TTL_HOURS") {
             Some(v) => v
@@ -79,6 +84,7 @@ impl Config {
             cf_imgbed_base_url,
             cf_imgbed_auth_code,
             cf_imgbed_api_token,
+            trust_proxy_headers,
         })
     }
 

@@ -14,6 +14,12 @@ pub fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
 }
 
+async fn begin_immediate(
+    pool: &SqlitePool,
+) -> Result<sqlx::Transaction<'static, Sqlite>, sqlx::Error> {
+    pool.begin_with("BEGIN IMMEDIATE").await
+}
+
 pub fn slugify_tag(name: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -334,6 +340,24 @@ pub async fn list_published_pages(pool: &SqlitePool) -> anyhow::Result<Vec<NavPa
     Ok(pages)
 }
 
+pub async fn get_next_scheduled_page_publish_at(
+    pool: &SqlitePool,
+) -> anyhow::Result<Option<String>> {
+    let now = now_rfc3339();
+    let row = sqlx::query(
+        "SELECT MIN(published_at) AS next_at \
+         FROM posts \
+         WHERE kind = 'page' \
+           AND status = 'published' \
+           AND published_at IS NOT NULL \
+           AND published_at > ?",
+    )
+    .bind(&now)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|r| r.try_get::<Option<String>, _>("next_at").ok().flatten()))
+}
+
 pub async fn list_all_published_pages_for_sitemap(
     pool: &SqlitePool,
 ) -> anyhow::Result<Vec<ArchivePostRow>> {
@@ -611,7 +635,7 @@ pub async fn create_post(pool: &SqlitePool, input: &NewPost) -> anyhow::Result<P
         input.published_at.clone()
     };
 
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_immediate(pool).await?;
 
     let result = sqlx::query(
         "INSERT INTO posts (slug, title, summary, source_typ, rendered_html, toc_json, \
@@ -661,7 +685,7 @@ pub async fn update_post(
     id: i64,
     input: &UpdatePost,
 ) -> anyhow::Result<Option<PostWithTags>> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_immediate(pool).await?;
 
     let existing = sqlx::query_as::<_, Post>(
         "SELECT id, slug, title, summary, source_typ, rendered_html, toc_json, status, \
@@ -777,7 +801,7 @@ pub async fn update_post_compiled(
     template_version: i64,
     content_hash: &str,
 ) -> anyhow::Result<()> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_immediate(pool).await?;
     sqlx::query(
         "UPDATE posts \
          SET rendered_html = ?, toc_json = ?, plain_text = ?, template_version = ?, content_hash = ? \
@@ -807,7 +831,7 @@ pub async fn update_post_compiled(
 }
 
 pub async fn delete_post(pool: &SqlitePool, id: i64) -> anyhow::Result<Option<Post>> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_immediate(pool).await?;
 
     let existing = sqlx::query_as::<_, Post>(
         "SELECT id, slug, title, summary, source_typ, rendered_html, toc_json, status, \
@@ -857,7 +881,7 @@ pub async fn backfill_search_index(
         return Ok(0);
     }
 
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_immediate(pool).await?;
     let mut updated = 0usize;
     for row in rows {
         let id: i64 = row.try_get("id")?;
@@ -1306,7 +1330,7 @@ pub async fn set_post_tags(
     post_id: i64,
     tag_names: &[String],
 ) -> anyhow::Result<Vec<Tag>> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_immediate(pool).await?;
     let result_tags = set_post_tags_tx(&mut tx, post_id, tag_names).await?;
     tx.commit().await?;
     Ok(result_tags)
@@ -1419,7 +1443,7 @@ pub async fn create_template_version(
     note: &str,
 ) -> anyhow::Result<Template> {
     let now = now_rfc3339();
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_immediate(pool).await?;
 
     sqlx::query("UPDATE templates SET is_active = 0 WHERE is_active = 1")
         .execute(&mut *tx)
@@ -1536,7 +1560,7 @@ async fn set_setting_tx(
 
 pub async fn save_site_settings(pool: &SqlitePool, settings: &SiteSettings) -> anyhow::Result<()> {
     let now = now_rfc3339();
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_immediate(pool).await?;
     set_setting_tx(&mut tx, "site_title", &settings.site_title, &now).await?;
     set_setting_tx(&mut tx, "site_subtitle", &settings.site_subtitle, &now).await?;
     set_setting_tx(&mut tx, "site_url", &settings.site_url, &now).await?;

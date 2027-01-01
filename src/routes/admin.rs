@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -49,6 +49,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/api/admin/upload-image", post(upload_image_handler))
         .layer(DefaultBodyLimit::max(upload_limit));
 
+    let import_route = Router::new()
+        .route("/api/admin/import", post(import_backup))
+        .layer(DefaultBodyLimit::max(20 * 1024 * 1024));
+
     Router::new()
         .route("/api/admin/posts", get(list_posts).post(create_post))
         .route(
@@ -92,6 +96,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/api/admin/account/password", put(change_password))
         .route("/api/admin/export", get(export_all))
         .merge(upload_route)
+        .merge(import_route)
         .route_layer(middleware::from_fn_with_state(state, admin_guard))
 }
 
@@ -199,11 +204,14 @@ async fn get_post(State(state): State<AppState>, Path(id): Path<i64>) -> Respons
             Json(json!({ "error": "Post not found" })),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Database error: {err}") })),
-        )
-            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, post_id = id, "Failed to load admin post");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -341,7 +349,16 @@ async fn create_post(State(state): State<AppState>, Json(payload): Json<PostPayl
 
     let active_tpl = match queries::get_active_template(&state.pool).await {
         Ok(Some(t)) => t,
-        _ => {
+        Ok(None) => {
+            tracing::error!("Active template not found in create_post");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Active template not found" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to load active template in create_post");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "Active template not found" })),
@@ -424,6 +441,7 @@ async fn create_post(State(state): State<AppState>, Json(payload): Json<PostPayl
             let status_code = if msg.contains("UNIQUE constraint") {
                 StatusCode::CONFLICT
             } else {
+                tracing::error!(error = %err, "Failed to create post");
                 StatusCode::INTERNAL_SERVER_ERROR
             };
             (status_code, Json(json!({ "error": msg }))).into_response()
@@ -446,6 +464,7 @@ async fn update_post(
                 .into_response();
         }
         Err(err) => {
+            tracing::error!(error = %err, post_id = id, "Failed to load post for update");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Database error: {err}") })),
@@ -487,7 +506,16 @@ async fn update_post(
 
     let active_tpl = match queries::get_active_template(&state.pool).await {
         Ok(Some(t)) => t,
-        _ => {
+        Ok(None) => {
+            tracing::error!(post_id = id, "Active template not found in update_post");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Active template not found" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            tracing::error!(error = %err, post_id = id, "Failed to load active template in update_post");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "Active template not found" })),
@@ -579,6 +607,7 @@ async fn update_post(
             let status_code = if msg.contains("UNIQUE constraint") {
                 StatusCode::CONFLICT
             } else {
+                tracing::error!(error = %err, post_id = id, "Failed to update post");
                 StatusCode::INTERNAL_SERVER_ERROR
             };
             (status_code, Json(json!({ "error": msg }))).into_response()
@@ -598,11 +627,14 @@ async fn delete_post(State(state): State<AppState>, Path(id): Path<i64>) -> Resp
             Json(json!({ "error": "Post not found" })),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Database error: {err}") })),
-        )
-            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, post_id = id, "Failed to delete post");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -617,6 +649,7 @@ async fn list_revisions(State(state): State<AppState>, Path(id): Path<i64>) -> R
                 .into_response();
         }
         Err(err) => {
+            tracing::error!(error = %err, post_id = id, "Failed to load post for revisions list");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Database error: {err}") })),
@@ -627,11 +660,14 @@ async fn list_revisions(State(state): State<AppState>, Path(id): Path<i64>) -> R
 
     match queries::list_post_revisions(&state.pool, id, 30).await {
         Ok(revisions) => (StatusCode::OK, Json(json!({ "revisions": revisions }))).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Database error: {err}") })),
-        )
-            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, post_id = id, "Failed to list post revisions");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -646,11 +682,14 @@ async fn get_revision(
             Json(json!({ "error": "Revision not found" })),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Database error: {err}") })),
-        )
-            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, post_id = id, rev_id = rev_id, "Failed to get post revision");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -668,6 +707,7 @@ async fn restore_revision(
                 .into_response();
         }
         Err(err) => {
+            tracing::error!(error = %err, post_id = id, "Failed to load post for revision restore");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Database error: {err}") })),
@@ -686,6 +726,7 @@ async fn restore_revision(
                 .into_response();
         }
         Err(err) => {
+            tracing::error!(error = %err, post_id = id, rev_id = rev_id, "Failed to load revision for restore");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Database error: {err}") })),
@@ -696,7 +737,16 @@ async fn restore_revision(
 
     let active_tpl = match queries::get_active_template(&state.pool).await {
         Ok(Some(t)) => t,
-        _ => {
+        Ok(None) => {
+            tracing::error!(post_id = id, rev_id = rev_id, "Active template not found in restore_revision");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Active template not found" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            tracing::error!(error = %err, post_id = id, rev_id = rev_id, "Failed to load active template in restore_revision");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "Active template not found" })),
@@ -782,11 +832,14 @@ async fn restore_revision(
             Json(json!({ "error": "Post not found" })),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Database error: {err}") })),
-        )
-            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, post_id = id, rev_id = rev_id, "Failed to restore post revision");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -812,6 +865,7 @@ async fn list_preview_tokens(State(state): State<AppState>, Path(id): Path<i64>)
                 .into_response();
         }
         Err(err) => {
+            tracing::error!(error = %err, post_id = id, "Failed to load post for preview tokens list");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Database error: {err}") })),
@@ -836,11 +890,14 @@ async fn list_preview_tokens(State(state): State<AppState>, Path(id): Path<i64>)
                 .collect();
             (StatusCode::OK, Json(json!({ "tokens": items }))).into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Database error: {err}") })),
-        )
-            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, post_id = id, "Failed to list preview tokens");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -859,6 +916,7 @@ async fn create_preview_token(
                 .into_response();
         }
         Err(err) => {
+            tracing::error!(error = %err, post_id = id, "Failed to load post for preview token creation");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Database error: {err}") })),
@@ -890,11 +948,14 @@ async fn create_preview_token(
             )
                 .into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Database error: {err}") })),
-        )
-            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, post_id = id, "Failed to create preview token");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -909,6 +970,7 @@ async fn revoke_preview_tokens(State(state): State<AppState>, Path(id): Path<i64
                 .into_response();
         }
         Err(err) => {
+            tracing::error!(error = %err, post_id = id, "Failed to load post for preview token revocation");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Database error: {err}") })),
@@ -923,11 +985,14 @@ async fn revoke_preview_tokens(State(state): State<AppState>, Path(id): Path<i64
             Json(json!({ "ok": true, "revoked": revoked })),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Database error: {err}") })),
-        )
-            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, post_id = id, "Failed to revoke preview tokens");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -984,6 +1049,7 @@ async fn preview_html(
     let tpl_code = match resolve_preview_template(&state, payload.template_code.as_deref()).await {
         Ok(c) => c,
         Err(err) => {
+            tracing::error!(error = %err, "Failed to resolve template for HTML preview");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "ok": false, "error": err.to_string(), "diagnostics": [] })),
@@ -1018,6 +1084,7 @@ async fn preview_pdf(
     let tpl_code = match resolve_preview_template(&state, payload.template_code.as_deref()).await {
         Ok(c) => c,
         Err(err) => {
+            tracing::error!(error = %err, "Failed to resolve template for PDF preview");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "ok": false, "error": err.to_string(), "diagnostics": [] })),
@@ -1083,11 +1150,18 @@ async fn get_template(State(state): State<AppState>) -> Response {
             })),
         )
             .into_response(),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "Failed to load template" })),
-        )
-            .into_response(),
+        (active_res, history_res) => {
+            tracing::error!(
+                active_err = ?active_res.as_ref().err(),
+                history_err = ?history_res.as_ref().err(),
+                "Failed to load template"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to load template" })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1134,6 +1208,7 @@ async fn update_template(
     {
         Ok(t) => t,
         Err(err) => {
+            tracing::error!(error = %err, "Failed to save template version");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Database error: {err}") })),
@@ -1143,6 +1218,7 @@ async fn update_template(
     };
 
     state.invalidate_site_cache();
+    state.engine.invalidate_all_pdf_cache();
 
     let mut recompile_started = false;
     if payload.recompile_all {
@@ -1189,6 +1265,7 @@ async fn rollback_template(
                 .into_response();
         }
         Err(err) => {
+            tracing::error!(error = %err, version = version, "Failed to load template version for rollback");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Database error: {err}") })),
@@ -1212,6 +1289,7 @@ async fn rollback_template(
     {
         Ok(t) => t,
         Err(err) => {
+            tracing::error!(error = %err, version = version, "Failed to create rollback template version");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Database error: {err}") })),
@@ -1221,6 +1299,7 @@ async fn rollback_template(
     };
 
     state.invalidate_site_cache();
+    state.engine.invalidate_all_pdf_cache();
 
     let mut recompile_started = false;
     if payload.recompile_all {
@@ -1509,6 +1588,7 @@ async fn get_settings(State(state): State<AppState>) -> Response {
     let settings = match queries::get_site_settings(&state.pool).await {
         Ok(s) => s,
         Err(err) => {
+            tracing::error!(error = %err, "Failed to load site settings");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Database error: {err}") })),
@@ -1582,6 +1662,7 @@ async fn update_settings(
     let uploader_json = match serde_json::to_string(&incoming_uploader) {
         Ok(s) => s,
         Err(err) => {
+            tracing::error!(error = %err, "Failed to serialize uploader_config");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Serialization error: {err}") })),
@@ -1597,21 +1678,26 @@ async fn update_settings(
         author_name: payload.author_name.trim().to_string(),
         pdf_allowed_image_hosts: payload.pdf_allowed_image_hosts.trim().to_string(),
         uploader_config: uploader_json,
-        giscus_repo: payload.giscus_repo.unwrap_or_default().trim().to_string(),
-        giscus_repo_id: payload.giscus_repo_id.unwrap_or_default().trim().to_string(),
+        giscus_repo: payload
+            .giscus_repo
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| existing.giscus_repo.clone()),
+        giscus_repo_id: payload
+            .giscus_repo_id
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| existing.giscus_repo_id.clone()),
         giscus_category: payload
             .giscus_category
-            .unwrap_or_default()
-            .trim()
-            .to_string(),
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| existing.giscus_category.clone()),
         giscus_category_id: payload
             .giscus_category_id
-            .unwrap_or_default()
-            .trim()
-            .to_string(),
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| existing.giscus_category_id.clone()),
     };
 
     if let Err(err) = queries::save_site_settings(&state.pool, &updated).await {
+        tracing::error!(error = %err, "Failed to save site settings");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("Database error: {err}") })),
@@ -1620,6 +1706,11 @@ async fn update_settings(
     }
 
     state.invalidate_site_cache();
+    if existing.author_name != updated.author_name
+        || existing.pdf_allowed_image_hosts != updated.pdf_allowed_image_hosts
+    {
+        state.engine.invalidate_all_pdf_cache();
+    }
 
     (
         StatusCode::OK,
@@ -1713,11 +1804,14 @@ async fn list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Res
             )
                 .into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Database error: {err}") })),
-        )
-            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to list active sessions");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1737,11 +1831,14 @@ async fn revoke_other_sessions(State(state): State<AppState>, headers: HeaderMap
             Json(json!({ "ok": true, "revoked": revoked })),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Database error: {err}") })),
-        )
-            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to revoke other sessions");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database error: {err}") })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1755,6 +1852,7 @@ struct ChangePasswordRequest {
 
 async fn change_password(
     State(state): State<AppState>,
+    extensions: axum::http::Extensions,
     headers: HeaderMap,
     Json(payload): Json<ChangePasswordRequest>,
 ) -> Response {
@@ -1783,18 +1881,61 @@ async fn change_password(
             .into_response();
     }
 
+    let peer_ip = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let pw_key = format!(
+        "pwchange:{}",
+        auth::extract_client_key_with_peer(&headers, peer_ip, state.config.trust_proxy_headers)
+    );
+    if let Err(retry_after) = state.login_limiter.lock().check_allowed(&pw_key) {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": format!("Too many password attempts. Please retry in {retry_after} seconds."),
+                "retry_after": retry_after,
+            })),
+        )
+            .into_response();
+        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(RETRY_AFTER, val);
+        }
+        return resp;
+    }
+
     let current_hash = state.admin_password_hash.read().clone();
-    if !auth::verify_password(&payload.current_password, &current_hash) {
+    let candidate_current = payload.current_password.clone();
+    let current_ok = tokio::task::spawn_blocking(move || {
+        auth::verify_password(&candidate_current, &current_hash)
+    })
+    .await
+    .unwrap_or(false);
+
+    if !current_ok {
+        state.login_limiter.lock().record_failure(&pw_key);
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "Current password is incorrect" })),
         )
             .into_response();
     }
+    state.login_limiter.lock().record_success(&pw_key);
 
-    let new_hash = match auth::hash_password(&payload.new_password) {
-        Ok(h) => h,
+    let candidate_new = payload.new_password.clone();
+    let new_hash = match tokio::task::spawn_blocking(move || auth::hash_password(&candidate_new))
+        .await
+    {
+        Ok(Ok(h)) => h,
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "Failed to hash new admin password");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Failed to hash password: {err}") })),
+            )
+                .into_response();
+        }
         Err(err) => {
+            tracing::error!(error = %err, "Password hashing task panicked");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Failed to hash password: {err}") })),
@@ -1806,6 +1947,7 @@ async fn change_password(
     if let Err(err) =
         queries::set_setting(&state.pool, auth::ADMIN_PASSWORD_HASH_SETTING, &new_hash).await
     {
+        tracing::error!(error = %err, "Failed to save new admin password hash");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("Failed to save password: {err}") })),
@@ -1838,6 +1980,7 @@ async fn export_all(State(state): State<AppState>) -> Response {
     let settings = match queries::get_site_settings(&state.pool).await {
         Ok(s) => s,
         Err(err) => {
+            tracing::error!(error = %err, "Failed to load site settings for export");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Database error: {err}") })),
@@ -1848,6 +1991,7 @@ async fn export_all(State(state): State<AppState>) -> Response {
     let templates = match queries::list_all_templates(&state.pool).await {
         Ok(t) => t,
         Err(err) => {
+            tracing::error!(error = %err, "Failed to load templates for export");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Database error: {err}") })),
@@ -1858,6 +2002,7 @@ async fn export_all(State(state): State<AppState>) -> Response {
     let posts = match queries::list_all_posts_with_tags(&state.pool).await {
         Ok(p) => p,
         Err(err) => {
+            tracing::error!(error = %err, "Failed to load posts for export");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Database error: {err}") })),
@@ -1893,6 +2038,7 @@ async fn export_all(State(state): State<AppState>) -> Response {
     let body = match serde_json::to_vec_pretty(&export_payload) {
         Ok(b) => b,
         Err(err) => {
+            tracing::error!(error = %err, "Failed to serialize export JSON");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Serialization error: {err}") })),
@@ -1913,6 +2059,505 @@ async fn export_all(State(state): State<AppState>) -> Response {
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportBackupWrapper {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    import_settings: bool,
+    #[serde(default)]
+    import_templates: bool,
+    backup: ExportBundle,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportBundle {
+    format_version: i64,
+    #[serde(default)]
+    settings: Option<ImportSettingsPayload>,
+    #[serde(default)]
+    templates: Vec<ImportTemplatePayload>,
+    #[serde(default)]
+    posts: Vec<ImportPostPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportSettingsPayload {
+    #[serde(default)]
+    site_title: Option<String>,
+    #[serde(default)]
+    site_subtitle: Option<String>,
+    #[serde(default)]
+    site_url: Option<String>,
+    #[serde(default)]
+    author_name: Option<String>,
+    #[serde(default)]
+    pdf_allowed_image_hosts: Option<String>,
+    #[serde(default)]
+    uploader_config: Option<Value>,
+    #[serde(default)]
+    giscus_repo: Option<String>,
+    #[serde(default)]
+    giscus_repo_id: Option<String>,
+    #[serde(default)]
+    giscus_category: Option<String>,
+    #[serde(default)]
+    giscus_category_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportTemplatePayload {
+    typst_code: String,
+    #[serde(default)]
+    custom_css: String,
+    #[serde(default)]
+    is_active: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ImportTag {
+    Name(String),
+    Obj { name: String },
+}
+
+impl ImportTag {
+    fn into_name(self) -> String {
+        match self {
+            ImportTag::Name(s) => s,
+            ImportTag::Obj { name } => name,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportPostPayload {
+    title: String,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    source_typ: String,
+    #[serde(default = "default_status")]
+    status: String,
+    #[serde(default = "default_kind")]
+    kind: String,
+    #[serde(default)]
+    pinned: Value,
+    #[serde(default)]
+    allow_pdf: Option<Value>,
+    #[serde(default)]
+    allow_source: Value,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    tags: Vec<ImportTag>,
+}
+
+fn json_value_to_bool(val: &Value, default: bool) -> bool {
+    match val {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_i64().map(|v| v != 0).unwrap_or(default),
+        Value::String(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Value::Null => default,
+        _ => default,
+    }
+}
+
+async fn import_backup(State(state): State<AppState>, Json(raw): Json<Value>) -> Response {
+    let (mode, import_settings, import_templates, bundle): (String, bool, bool, ExportBundle) =
+        if raw.get("backup").is_some() {
+            match serde_json::from_value::<ImportBackupWrapper>(raw) {
+                Ok(w) => {
+                    let m = match w.mode.as_deref().map(str::trim) {
+                        Some("overwrite") => "overwrite".to_string(),
+                        Some("skip_existing") | Some("") | None => "skip_existing".to_string(),
+                        Some(other) => {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "error": format!("Invalid import mode: {other}") })),
+                            )
+                                .into_response();
+                        }
+                    };
+                    (m, w.import_settings, w.import_templates, w.backup)
+                }
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": format!("Invalid backup wrapper: {err}") })),
+                    )
+                        .into_response();
+                }
+            }
+        } else {
+            match serde_json::from_value::<ExportBundle>(raw) {
+                Ok(b) => ("skip_existing".to_string(), false, false, b),
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": format!("Invalid backup JSON: {err}") })),
+                    )
+                        .into_response();
+                }
+            }
+        };
+
+    if bundle.format_version != 1 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Unsupported backup format_version: {} (expected 1)", bundle.format_version)
+            })),
+        )
+            .into_response();
+    }
+
+    if bundle.posts.len() > 5000 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Too many posts in backup ({} > 5000 limit)", bundle.posts.len())
+            })),
+        )
+            .into_response();
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut template_imported = false;
+    let mut settings_imported = false;
+    let mut created_posts: usize = 0;
+    let mut updated_posts: usize = 0;
+    let mut skipped_posts: usize = 0;
+
+    if import_templates && !bundle.templates.is_empty() {
+        let candidate = bundle
+            .templates
+            .iter()
+            .rev()
+            .find(|t| t.is_active != 0)
+            .or_else(|| bundle.templates.last());
+        if let Some(tpl) = candidate {
+            if let Err(diags) = state.engine.validate_template(&tpl.typst_code).await {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "error": "Imported template failed trial compilation",
+                        "diagnostics": diags,
+                    })),
+                )
+                    .into_response();
+            }
+            if let Err(err) = queries::create_template_version(
+                &state.pool,
+                &tpl.typst_code,
+                &tpl.custom_css,
+                "Imported from backup",
+            )
+            .await
+            {
+                tracing::error!(error = %err, "Failed to save imported template");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Database error: {err}") })),
+                )
+                    .into_response();
+            }
+            template_imported = true;
+        }
+    }
+
+    if import_settings {
+        if let Some(incoming_settings) = bundle.settings {
+            let existing = match queries::get_site_settings(&state.pool).await {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::error!(error = %err, "Failed to load existing settings during import");
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": format!("Database error: {err}") })),
+                    )
+                        .into_response();
+                }
+            };
+            let existing_uploader: UploaderConfig =
+                serde_json::from_str(&existing.uploader_config).unwrap_or_default();
+
+            let uploader_json = if let Some(val) = incoming_settings.uploader_config {
+                match parse_uploader_config_value(&val) {
+                    Ok(mut cfg) => {
+                        cfg.merge_secrets(&existing_uploader);
+                        match serde_json::to_string(&cfg) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                tracing::error!(error = %err, "Failed to serialize imported uploader_config");
+                                return (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(json!({ "error": format!("Serialization error: {err}") })),
+                                )
+                                    .into_response();
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": format!("Invalid imported uploader_config: {err}") })),
+                        )
+                            .into_response();
+                    }
+                }
+            } else {
+                existing.uploader_config.clone()
+            };
+
+            let updated_settings = SiteSettings {
+                site_title: incoming_settings
+                    .site_title
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| existing.site_title.clone()),
+                site_subtitle: incoming_settings
+                    .site_subtitle
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| existing.site_subtitle.clone()),
+                site_url: incoming_settings
+                    .site_url
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .unwrap_or_else(|| existing.site_url.clone()),
+                author_name: incoming_settings
+                    .author_name
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| existing.author_name.clone()),
+                pdf_allowed_image_hosts: incoming_settings
+                    .pdf_allowed_image_hosts
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| existing.pdf_allowed_image_hosts.clone()),
+                uploader_config: uploader_json,
+                giscus_repo: incoming_settings
+                    .giscus_repo
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| existing.giscus_repo.clone()),
+                giscus_repo_id: incoming_settings
+                    .giscus_repo_id
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| existing.giscus_repo_id.clone()),
+                giscus_category: incoming_settings
+                    .giscus_category
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| existing.giscus_category.clone()),
+                giscus_category_id: incoming_settings
+                    .giscus_category_id
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| existing.giscus_category_id.clone()),
+            };
+
+            if let Err(err) = queries::save_site_settings(&state.pool, &updated_settings).await {
+                tracing::error!(error = %err, "Failed to save imported site settings");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Database error: {err}") })),
+                )
+                    .into_response();
+            }
+            settings_imported = true;
+        }
+    }
+
+    let active_tpl = match queries::get_active_template(&state.pool).await {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            tracing::error!("Active template not found during backup import");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Active template not found" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to load active template during backup import");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Active template not found" })),
+            )
+                .into_response();
+        }
+    };
+    let settings = queries::get_site_settings(&state.pool)
+        .await
+        .unwrap_or_default();
+    let now_date = Utc::now().format("%Y-%m-%d").to_string();
+
+    for p in bundle.posts {
+        let title = p.title.trim().to_string();
+        if title.is_empty() {
+            warnings.push("跳过一篇标题为空的文章记录".to_string());
+            skipped_posts += 1;
+            continue;
+        }
+        let slug = sanitize_slug(&p.slug, &title);
+        let kind = normalize_kind(&p.kind).to_string();
+        if kind == "page" && (is_reserved_page_slug(&slug) || is_reserved_page_slug(&p.slug)) {
+            warnings.push(format!(
+                "独立页面《{title}》使用了保留 slug「{slug}」，已跳过"
+            ));
+            skipped_posts += 1;
+            continue;
+        }
+
+        let existing = match queries::get_post_by_slug(&state.pool, &slug).await {
+            Ok(e) => e,
+            Err(err) => {
+                tracing::error!(error = %err, slug = %slug, "Failed to check existing post during import");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Database error: {err}") })),
+                )
+                    .into_response();
+            }
+        };
+
+        if existing.is_some() && mode == "skip_existing" {
+            skipped_posts += 1;
+            continue;
+        }
+
+        let mut status = normalize_status(&p.status).to_string();
+        let published_at = match normalize_published_at(p.published_at) {
+            Ok(v) => v,
+            Err(_) => {
+                warnings.push(format!(
+                    "《{title}》({slug}) 的发布时间格式无效，已忽略该时间字段"
+                ));
+                None
+            }
+        };
+        let pinned = json_value_to_bool(&p.pinned, false);
+        let allow_pdf = p
+            .allow_pdf
+            .as_ref()
+            .map(|v| json_value_to_bool(v, true))
+            .unwrap_or(true);
+        let allow_source = json_value_to_bool(&p.allow_source, false);
+        let tags: Vec<String> = p
+            .tags
+            .into_iter()
+            .map(ImportTag::into_name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let pub_date = published_at
+            .as_deref()
+            .map(crate::routes::public::format_date_display)
+            .unwrap_or_else(|| now_date.clone());
+        let meta = DocMeta {
+            title: title.clone(),
+            summary: p.summary.clone(),
+            author: settings.author_name.clone(),
+            published_at: pub_date,
+            updated_at: now_date.clone(),
+            slug: slug.clone(),
+            tags: tags.clone(),
+        };
+
+        let compiled = state
+            .engine
+            .compile_html_with_meta(&p.source_typ, &active_tpl.typst_code, &meta)
+            .await;
+        if !compiled.ok && status == "published" {
+            status = "draft".to_string();
+            warnings.push(format!(
+                "《{title}》({slug}) 编译失败，已自动降级保存为草稿"
+            ));
+        }
+
+        let toc_json = serde_json::to_string(&compiled.toc).unwrap_or_else(|_| "[]".to_string());
+        let plain_text = extract_plain_text_from_html(&compiled.html);
+        let content_hash = TypstEngine::compute_content_hash(&p.source_typ, active_tpl.version);
+
+        if let Some(ex) = existing {
+            let input = UpdatePost {
+                slug: slug.clone(),
+                title,
+                summary: p.summary,
+                source_typ: p.source_typ,
+                rendered_html: compiled.html,
+                toc_json,
+                status,
+                kind,
+                pinned,
+                allow_pdf,
+                allow_source,
+                plain_text,
+                template_version: active_tpl.version,
+                content_hash,
+                published_at,
+                tags,
+            };
+            if let Err(err) = queries::update_post(&state.pool, ex.post.id, &input).await {
+                tracing::error!(error = %err, slug = %slug, "Failed to overwrite post during import");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Database error: {err}") })),
+                )
+                    .into_response();
+            }
+            updated_posts += 1;
+        } else {
+            let input = NewPost {
+                slug: slug.clone(),
+                title,
+                summary: p.summary,
+                source_typ: p.source_typ,
+                rendered_html: compiled.html,
+                toc_json,
+                status,
+                kind,
+                pinned,
+                allow_pdf,
+                allow_source,
+                plain_text,
+                template_version: active_tpl.version,
+                content_hash,
+                published_at,
+                tags,
+            };
+            if let Err(err) = queries::create_post(&state.pool, &input).await {
+                tracing::error!(error = %err, slug = %slug, "Failed to create post during import");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Database error: {err}") })),
+                )
+                    .into_response();
+            }
+            created_posts += 1;
+        }
+    }
+
+    state.invalidate_site_cache();
+    state.engine.invalidate_all_pdf_cache();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "created_posts": created_posts,
+            "updated_posts": updated_posts,
+            "skipped_posts": skipped_posts,
+            "template_imported": template_imported,
+            "settings_imported": settings_imported,
+            "warnings": warnings,
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ pub const ADMIN_PASSWORD_HASH_SETTING: &str = "admin_password_hash";
 
 const LOGIN_RATE_LIMIT_WINDOW: StdDuration = StdDuration::from_secs(300);
 const LOGIN_RATE_LIMIT_MAX_FAILURES: usize = 10;
+const LOGIN_RATE_LIMIT_MAX_KEYS: usize = 4096;
 
 /// Sliding-window login rate limiter keyed by client identifier.
 #[derive(Debug)]
@@ -30,6 +31,7 @@ pub struct LoginRateLimiter {
     attempts: HashMap<String, Vec<Instant>>,
     window: StdDuration,
     max_failures: usize,
+    max_keys: usize,
 }
 
 impl Default for LoginRateLimiter {
@@ -44,6 +46,7 @@ impl LoginRateLimiter {
             attempts: HashMap::new(),
             window: LOGIN_RATE_LIMIT_WINDOW,
             max_failures: LOGIN_RATE_LIMIT_MAX_FAILURES,
+            max_keys: LOGIN_RATE_LIMIT_MAX_KEYS,
         }
     }
 
@@ -53,6 +56,17 @@ impl LoginRateLimiter {
             attempts: HashMap::new(),
             window,
             max_failures,
+            max_keys: LOGIN_RATE_LIMIT_MAX_KEYS,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limits_and_capacity(window: StdDuration, max_failures: usize, max_keys: usize) -> Self {
+        Self {
+            attempts: HashMap::new(),
+            window,
+            max_failures,
+            max_keys: max_keys.max(1),
         }
     }
 
@@ -83,6 +97,16 @@ impl LoginRateLimiter {
             list.retain(|ts| now.saturating_duration_since(*ts) < window);
             !list.is_empty()
         });
+        if !self.attempts.contains_key(key) && self.attempts.len() >= self.max_keys {
+            if let Some(oldest_key) = self
+                .attempts
+                .iter()
+                .min_by_key(|(_, list)| list.last().copied().unwrap_or(now))
+                .map(|(k, _)| k.clone())
+            {
+                self.attempts.remove(&oldest_key);
+            }
+        }
         self.attempts.entry(key.to_string()).or_default().push(now);
     }
 
@@ -91,24 +115,36 @@ impl LoginRateLimiter {
     }
 }
 
-pub fn extract_client_key(headers: &HeaderMap) -> String {
-    if let Some(ip) = headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return ip.to_string();
-    }
-    if let Some(xff) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-            return first.to_string();
+pub fn extract_client_key_with_peer(
+    headers: &HeaderMap,
+    peer_ip: Option<std::net::IpAddr>,
+    trust_proxy_headers: bool,
+) -> String {
+    if trust_proxy_headers {
+        if let Some(ip) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ip.chars().take(128).collect();
+        }
+        if let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+                return first.chars().take(128).collect();
+            }
         }
     }
-    "global".to_string()
+    peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "global".to_string())
+}
+
+pub fn extract_client_key(headers: &HeaderMap) -> String {
+    extract_client_key_with_peer(headers, None, true)
 }
 
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
@@ -350,5 +386,41 @@ mod tests {
 
         headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.5"));
         assert_eq!(extract_client_key(&headers), "203.0.113.5");
+    }
+
+    #[test]
+    fn login_rate_limiter_evicts_oldest_key_at_capacity() {
+        let mut limiter = LoginRateLimiter::with_limits_and_capacity(StdDuration::from_secs(60), 2, 2);
+        limiter.record_failure("ip-1");
+        std::thread::sleep(StdDuration::from_millis(10));
+        limiter.record_failure("ip-2");
+        std::thread::sleep(StdDuration::from_millis(10));
+        limiter.record_failure("ip-3");
+
+        assert_eq!(limiter.attempts.len(), 2);
+        assert!(!limiter.attempts.contains_key("ip-1"));
+        assert!(limiter.attempts.contains_key("ip-2"));
+        assert!(limiter.attempts.contains_key("ip-3"));
+    }
+
+    #[test]
+    fn extract_client_key_respects_trust_proxy_flag() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.99"));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.42"));
+        let peer: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+
+        assert_eq!(
+            extract_client_key_with_peer(&headers, Some(peer), true),
+            "203.0.113.99"
+        );
+        assert_eq!(
+            extract_client_key_with_peer(&headers, Some(peer), false),
+            "192.0.2.10"
+        );
+        assert_eq!(
+            extract_client_key_with_peer(&headers, None, false),
+            "global"
+        );
     }
 }

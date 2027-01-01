@@ -7,16 +7,18 @@ pub mod uploader;
 
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use axum::extract::Request;
-use axum::http::header::{REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS};
-use axum::http::HeaderValue;
+use axum::http::header::{
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
+use axum::http::{HeaderName, HeaderValue};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::Router;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -56,6 +58,8 @@ pub struct SiteChromeCache {
     pub custom_css: String,
     pub template_version: i64,
     pub nav_pages: Vec<NavPage>,
+    pub cached_at: Instant,
+    pub next_page_publish_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone)]
@@ -78,7 +82,13 @@ impl AppState {
     }
 }
 
+const ADMIN_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'";
+const PUBLIC_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' https://giscus.app; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data: blob:; font-src 'self' data:; connect-src 'self'; frame-src https://giscus.app; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'";
+const PERMISSIONS_POLICY_VALUE: &str = "camera=(), microphone=(), geolocation=(), payment=()";
+
 async fn security_headers(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let is_admin = path == "/admin" || path.starts_with("/admin/");
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers
@@ -90,6 +100,20 @@ async fn security_headers(req: Request, next: Next) -> Response {
     headers
         .entry(X_FRAME_OPTIONS)
         .or_insert(HeaderValue::from_static("SAMEORIGIN"));
+    headers
+        .entry(HeaderName::from_static("permissions-policy"))
+        .or_insert(HeaderValue::from_static(PERMISSIONS_POLICY_VALUE));
+
+    let is_html = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.trim_start().to_ascii_lowercase().starts_with("text/html"));
+    if is_html {
+        let csp = if is_admin { ADMIN_CSP } else { PUBLIC_CSP };
+        headers
+            .entry(CONTENT_SECURITY_POLICY)
+            .or_insert(HeaderValue::from_static(csp));
+    }
     resp
 }
 
@@ -232,9 +256,7 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<AppState> {
 }
 
 fn sample_welcome_post_source() -> &'static str {
-    r#"= Welcome to TyPress
-
-*TyPress* is a self-hosted publishing engine powered by Rust and embedded Typst. Every article compiles from a single `.typ` source into semantic HTML (with native MathML) for the web and a print-ready PDF for download.
+    r##"*TyPress* is a self-hosted publishing engine powered by Rust and embedded Typst. Every article compiles from a single `.typ` source into semantic HTML (with native MathML) for the web and a print-ready PDF for download.
 
 == Mathematics with Native MathML
 
@@ -256,16 +278,33 @@ fn main() {
   Edit your global template in `/admin` to restyle both the HTML output and the exported PDF.
 ]
 
-== External Images
+== Vector Diagrams & External Images
 
-Images are referenced via HTTPS URLs rather than embedded as base64 in HTML:
+Inline Typst graphics compile directly to crisp SVG on the web and vector paths in PDF:
 
-#pic("https://img.saulchen.com/placeholder.png", alt: "TyPress sample image", caption: "Sample #pic directive (replace with your uploaded image URL).")
+#frame[
+  #rect(
+    inset: (x: 18pt, y: 12pt),
+    radius: 6pt,
+    fill: rgb("#f8fafc"),
+    stroke: 0.8pt + rgb("#cbd5e1"),
+  )[
+    #align(center)[
+      *Single `.typ` Source* $arrow.r$ *HTML + MathML* / *Cached PDF*
+    ]
+  ]
+]
+
+External images are referenced via HTTPS URLs rather than embedded as base64 in HTML:
+
+```typst
+#pic("https://img.example.com/photo.png", alt: "Sample photo", caption: "Optional caption")
+```
 
 == What to Try Next
 
 - Sign in at `/admin` to create, preview, and publish posts.
 - Upload images directly from the editor with drag-and-drop or paste.
 - Append `/pdf` to this post URL to inspect the cached PDF export.
-"#
+"##
 }

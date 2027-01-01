@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use chrono::{DateTime, Datelike};
+use chrono::{DateTime, Datelike, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -185,6 +185,7 @@ struct PostDetailTemplate {
     giscus_category_id: String,
     word_count: usize,
     reading_minutes: usize,
+    uncompiled_preview: bool,
     prev_post: Option<AdjacentPostView>,
     next_post: Option<AdjacentPostView>,
 }
@@ -304,9 +305,17 @@ pub(crate) fn sanitize_custom_css(css: &str) -> String {
     re.replace_all(css, r"<\/style").into_owned()
 }
 
+const SITE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub(crate) async fn load_site_chrome(state: &AppState) -> SiteChromeCache {
     if let Some(cached) = state.site_cache.read().clone() {
-        return cached;
+        let within_ttl = cached.cached_at.elapsed() < SITE_CACHE_TTL;
+        let scheduled_due = cached
+            .next_page_publish_at
+            .is_some_and(|publish_at| Utc::now() >= publish_at);
+        if within_ttl && !scheduled_due {
+            return cached;
+        }
     }
 
     let settings = queries::get_site_settings(&state.pool)
@@ -322,12 +331,20 @@ pub(crate) async fn load_site_chrome(state: &AppState) -> SiteChromeCache {
     let nav_pages = queries::list_published_pages(&state.pool)
         .await
         .unwrap_or_default();
+    let next_page_publish_at = queries::get_next_scheduled_page_publish_at(&state.pool)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
+        .map(|dt| dt.with_timezone(&Utc));
 
     let chrome = SiteChromeCache {
         settings,
         custom_css: sanitize_custom_css(&raw_css),
         template_version,
         nav_pages,
+        cached_at: std::time::Instant::now(),
+        next_page_publish_at,
     };
     *state.site_cache.write() = Some(chrome.clone());
     chrome
@@ -403,50 +420,11 @@ fn is_cjk_ideograph(ch: char) -> bool {
     )
 }
 
-fn count_words_from_html(html: &str) -> usize {
+fn count_words_from_plain_text(text: &str) -> usize {
     let mut count: usize = 0;
-    let mut in_tag = false;
     let mut in_word = false;
-    let mut chars = html.chars().peekable();
 
-    while let Some(ch) = chars.next() {
-        if in_tag {
-            if ch == '>' {
-                in_tag = false;
-            }
-            continue;
-        }
-        if ch == '<' {
-            in_tag = true;
-            in_word = false;
-            continue;
-        }
-        if ch == '&' {
-            let mut entity = String::new();
-            let mut closed = false;
-            let mut peek_iter = chars.clone();
-            for next_ch in peek_iter.by_ref() {
-                if next_ch == ';' {
-                    closed = true;
-                    break;
-                }
-                if entity.len() >= 12 || !(next_ch.is_ascii_alphanumeric() || next_ch == '#') {
-                    break;
-                }
-                entity.push(next_ch);
-            }
-            if closed && !entity.is_empty() {
-                chars = peek_iter;
-                if matches!(entity.as_str(), "apos" | "#39" | "#x27" | "#X27") && in_word {
-                    continue;
-                }
-                in_word = false;
-                continue;
-            }
-            in_word = false;
-            continue;
-        }
-
+    for ch in text.chars() {
         if is_cjk_ideograph(ch) {
             in_word = false;
             count += 1;
@@ -463,6 +441,19 @@ fn count_words_from_html(html: &str) -> usize {
     }
 
     count
+}
+
+fn count_words_from_html(html: &str) -> usize {
+    let plain = crate::typst_engine::html_post::extract_plain_text_from_html(html);
+    count_words_from_plain_text(&plain)
+}
+
+fn count_post_words(post: &Post) -> usize {
+    if !post.plain_text.is_empty() {
+        count_words_from_plain_text(&post.plain_text)
+    } else {
+        count_words_from_html(&post.rendered_html)
+    }
 }
 
 fn estimate_reading_minutes(word_count: usize) -> usize {
@@ -711,7 +702,7 @@ async fn post_detail_handler(
     }
 
     let toc: Vec<TocItem> = serde_json::from_str(&post.post.toc_json).unwrap_or_default();
-    let word_count = count_words_from_html(&post.post.rendered_html);
+    let word_count = count_post_words(&post.post);
     let reading_minutes = estimate_reading_minutes(word_count);
 
     let base_url = normalized_base_url(&chrome.settings.site_url);
@@ -759,6 +750,7 @@ async fn post_detail_handler(
         giscus_category_id: chrome.settings.giscus_category_id,
         word_count,
         reading_minutes,
+        uncompiled_preview: false,
         prev_post,
         next_post,
     };
@@ -810,7 +802,7 @@ async fn page_detail_handler(
         .as_deref()
         .unwrap_or(&post.post.created_at);
     let toc: Vec<TocItem> = serde_json::from_str(&post.post.toc_json).unwrap_or_default();
-    let word_count = count_words_from_html(&post.post.rendered_html);
+    let word_count = count_post_words(&post.post);
     let reading_minutes = estimate_reading_minutes(word_count);
 
     let base_url = normalized_base_url(&chrome.settings.site_url);
@@ -859,6 +851,7 @@ async fn page_detail_handler(
         giscus_category_id: chrome.settings.giscus_category_id,
         word_count,
         reading_minutes,
+        uncompiled_preview: false,
         prev_post: None,
         next_post: None,
     };
@@ -912,6 +905,7 @@ async fn render_post_pdf(
         _ => match queries::get_active_template(&state.pool).await {
             Ok(Some(t)) => t,
             _ => {
+                tracing::error!(slug = %post.slug, "Active template not found while serving PDF");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Active template not found",
@@ -1245,8 +1239,10 @@ async fn preview_token_handler(
     let published_at_display = format_date_display(&published_raw);
     let updated_at_display = format_date_display(&post.post.updated_at);
     let toc: Vec<TocItem> = serde_json::from_str(&post.post.toc_json).unwrap_or_default();
-    let word_count = count_words_from_html(&post.post.rendered_html);
+    let word_count = count_post_words(&post.post);
     let reading_minutes = estimate_reading_minutes(word_count);
+    let uncompiled_preview =
+        post.post.rendered_html.trim().is_empty() && !post.post.source_typ.trim().is_empty();
     let is_page = post.post.kind == "page";
     let status_label = if post.post.status == "published" {
         "已发布"
@@ -1296,6 +1292,7 @@ async fn preview_token_handler(
         giscus_category_id: String::new(),
         word_count,
         reading_minutes,
+        uncompiled_preview,
         prev_post: None,
         next_post: None,
     };
@@ -1714,5 +1711,14 @@ mod tests {
         assert_eq!(estimate_reading_minutes(301), 2);
         assert_eq!(estimate_reading_minutes(600), 2);
         assert_eq!(estimate_reading_minutes(601), 3);
+    }
+
+    #[test]
+    fn word_count_strips_style_and_script_blocks() {
+        let html = "<style>.foo { color: red; font-size: 14px; }</style>\
+                    <script>var secretToken = 'ignored'; console.log(123);</script>\
+                    <p>Hello world 你好</p>";
+        // Hello (1), world (2), 你 (3), 好 (4)
+        assert_eq!(count_words_from_html(html), 4);
     }
 }

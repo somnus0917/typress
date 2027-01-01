@@ -13,15 +13,37 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_env()?;
     let state = typress::bootstrap(&config).await?;
     let pool = state.pool.clone();
+    let cleanup_pool = state.pool.clone();
+    let cleanup_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+        // Skip immediate tick because bootstrap() already purged on startup.
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if let Err(err) = typress::db::queries::purge_expired_sessions(&cleanup_pool).await {
+                tracing::warn!(error = %err, "Periodic expired session purge failed");
+            }
+            if let Err(err) =
+                typress::db::queries::purge_expired_preview_tokens(&cleanup_pool).await
+            {
+                tracing::warn!(error = %err, "Periodic expired preview token purge failed");
+            }
+        }
+    });
+
     let app = typress::build_app(state);
 
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
     tracing::info!(addr = %config.bind_addr, "TyPress listening");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
+    cleanup_task.abort();
     tracing::info!("Shutting down database pool");
     pool.close().await;
     Ok(())

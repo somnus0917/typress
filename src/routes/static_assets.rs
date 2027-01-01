@@ -1,4 +1,4 @@
-use axum::extract::Path;
+use axum::extract::{Path, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -44,14 +44,21 @@ async fn serve_static(Path(path): Path<String>, headers: HeaderMap) -> Response 
     serve_embedded(cleaned, "public, max-age=86400", &headers)
 }
 
-async fn serve_admin_index(headers: HeaderMap) -> Response {
-    serve_embedded("admin/index.html", "no-cache", &headers)
+async fn serve_admin_index(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    serve_admin_html(&state.asset_version, &headers)
 }
 
-async fn serve_admin_spa(Path(path): Path<String>, headers: HeaderMap) -> Response {
+async fn serve_admin_spa(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+) -> Response {
     let cleaned = path.trim_start_matches('/');
     let candidate = format!("admin/{cleaned}");
     if StaticAssets::get(&candidate).is_some() {
+        if cleaned == "index.html" {
+            return serve_admin_html(&state.asset_version, &headers);
+        }
         let cache = if cleaned.ends_with(".html") {
             "no-cache"
         } else {
@@ -59,7 +66,29 @@ async fn serve_admin_spa(Path(path): Path<String>, headers: HeaderMap) -> Respon
         };
         serve_embedded(&candidate, cache, &headers)
     } else {
-        serve_embedded("admin/index.html", "no-cache", &headers)
+        serve_admin_html(&state.asset_version, &headers)
+    }
+}
+
+fn serve_admin_html(asset_version: &str, headers: &HeaderMap) -> Response {
+    match StaticAssets::get("admin/index.html") {
+        Some(content) => {
+            let html = String::from_utf8_lossy(content.data.as_ref())
+                .replace(
+                    "href=\"/static/css/blog.css\"",
+                    &format!("href=\"/static/css/blog.css?v={asset_version}\""),
+                )
+                .replace(
+                    "href=\"/static/admin/admin.css\"",
+                    &format!("href=\"/static/admin/admin.css?v={asset_version}\""),
+                )
+                .replace(
+                    "src=\"/static/admin/admin.js\"",
+                    &format!("src=\"/static/admin/admin.js?v={asset_version}\""),
+                );
+            serve_bytes(html.as_bytes(), "text/html; charset=utf-8", "no-cache", headers)
+        }
+        None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
     }
 }
 
@@ -77,37 +106,46 @@ fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
     })
 }
 
+fn serve_bytes(
+    bytes: &[u8],
+    mime: &str,
+    cache_control: &'static str,
+    headers: &HeaderMap,
+) -> Response {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hex::encode(hasher.finalize());
+    let etag = format!("\"sha256-{}\"", &digest[..16]);
+
+    if etag_matches(headers, &etag) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        if let Ok(val) = HeaderValue::from_str(&etag) {
+            resp.headers_mut().insert(ETAG, val);
+        }
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+        return resp;
+    }
+
+    let mut resp = (StatusCode::OK, bytes.to_vec()).into_response();
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_str(mime)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        resp.headers_mut().insert(ETAG, val);
+    }
+    resp
+}
+
 fn serve_embedded(path: &str, cache_control: &'static str, headers: &HeaderMap) -> Response {
     match StaticAssets::get(path) {
         Some(content) => {
-            let mut hasher = Sha256::new();
-            hasher.update(content.data.as_ref());
-            let digest = hex::encode(hasher.finalize());
-            let etag = format!("\"sha256-{}\"", &digest[..16]);
-
-            if etag_matches(headers, &etag) {
-                let mut resp = StatusCode::NOT_MODIFIED.into_response();
-                if let Ok(val) = HeaderValue::from_str(&etag) {
-                    resp.headers_mut().insert(ETAG, val);
-                }
-                resp.headers_mut()
-                    .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
-                return resp;
-            }
-
             let mime = mime_guess::from_path(path).first_or_octet_stream();
-            let mut resp = (StatusCode::OK, content.data.into_owned()).into_response();
-            resp.headers_mut().insert(
-                CONTENT_TYPE,
-                HeaderValue::from_str(mime.as_ref())
-                    .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
-            );
-            resp.headers_mut()
-                .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
-            if let Ok(val) = HeaderValue::from_str(&etag) {
-                resp.headers_mut().insert(ETAG, val);
-            }
-            resp
+            serve_bytes(content.data.as_ref(), mime.as_ref(), cache_control, headers)
         }
         None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
     }

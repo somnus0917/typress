@@ -72,7 +72,16 @@
     </header>
 
     <div class="prose typ-content">
+      {% if uncompiled_preview %}
+      <div class="typ-callout typ-callout-warning" role="alert">
+        <div class="typ-callout-title">草稿尚未通过编译</div>
+        <div class="typ-callout-body">
+          <p>当前草稿的 Typst 源码存在编译错误，暂时无法展示渲染后的正文内容。请前往管理后台修正诊断提示并重新保存后再预览。</p>
+        </div>
+      </div>
+      {% else %}
       {{ rendered_html|safe }}
+      {% endif %}
     </div>
 
     {% if !is_page && (prev_post.is_some() || next_post.is_some()) %}
