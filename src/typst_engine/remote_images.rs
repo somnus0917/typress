@@ -63,11 +63,11 @@ pub fn parse_allowed_hosts(raw: &str) -> Vec<String> {
 
 /// Extract unique `https://` URLs referenced by `#pic("https://...", ...)` in `source_typ`,
 /// preserving order of first appearance and capped at [`MAX_REMOTE_IMAGES`] (30).
+#[expect(clippy::expect_used, reason = "compile-time constant regex literal")]
 pub fn extract_pic_urls(source_typ: &str) -> Vec<String> {
     static PIC_RE: OnceLock<Regex> = OnceLock::new();
     let re = PIC_RE.get_or_init(|| {
-        Regex::new(r#"(?s)#pic\s*\(\s*"(https://[^"\s\r\n]+)""#)
-            .expect("valid pic url regex")
+        Regex::new(r#"(?s)#pic\s*\(\s*"(https://[^"\s\r\n]+)""#).expect("valid pic url regex")
     });
 
     let mut seen = HashSet::new();
@@ -78,12 +78,13 @@ pub fn extract_pic_urls(source_typ: &str) -> Vec<String> {
             break;
         }
         let raw_url = &caps[1];
-        if let Ok(parsed) = Url::parse(raw_url) {
-            if parsed.scheme().eq_ignore_ascii_case("https") && parsed.host_str().is_some() {
-                let candidate = raw_url.to_string();
-                if seen.insert(candidate.clone()) {
-                    urls.push(candidate);
-                }
+        if let Ok(parsed) = Url::parse(raw_url)
+            && parsed.scheme().eq_ignore_ascii_case("https")
+            && parsed.host_str().is_some()
+        {
+            let candidate = raw_url.to_string();
+            if seen.insert(candidate.clone()) {
+                urls.push(candidate);
             }
         }
     }
@@ -264,6 +265,21 @@ fn is_ipv6_blocked(ip: Ipv6Addr) -> bool {
         return true;
     }
 
+    // Teredo tunneling (2001:0000::/32)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return true;
+    }
+
+    // Benchmarking (2001:0002::/48)
+    if segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000 {
+        return true;
+    }
+
+    // ORCHID (2001:10::/28) and ORCHIDv2 (2001:20::/28)
+    if segs[0] == 0x2001 && ((segs[1] & 0xfff0) == 0x0010 || (segs[1] & 0xfff0) == 0x0020) {
+        return true;
+    }
+
     // 6to4 (2002::/16) wrapping embedded IPv4
     if segs[0] == 0x2002 {
         let v4 = Ipv4Addr::new(
@@ -385,10 +401,10 @@ fn validate_url_basic(raw_url: &str, allowed_hosts: &[String]) -> Result<Url, St
         .ok_or_else(|| "URL missing host".to_string())?;
 
     // Reject IP literals targeting blocked ranges immediately.
-    if let Ok(ip) = host.trim_matches(&['[', ']'][..]).parse::<IpAddr>() {
-        if is_ip_blocked(ip) {
-            return Err(format!("blocked IP literal: {ip}"));
-        }
+    if let Ok(ip) = host.trim_matches(&['[', ']'][..]).parse::<IpAddr>()
+        && is_ip_blocked(ip)
+    {
+        return Err(format!("blocked IP literal: {ip}"));
     }
 
     if !is_host_allowed(host, allowed_hosts) {
@@ -402,10 +418,7 @@ async fn resolve_and_validate_addrs(host: &str) -> Result<Vec<SocketAddr>, std::
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0))
         .await
         .map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("DNS resolution failed for `{host}`: {e}"),
-            )
+            std::io::Error::new(e.kind(), format!("DNS resolution failed for `{host}`: {e}"))
         })?
         .collect();
 
@@ -420,10 +433,7 @@ async fn resolve_and_validate_addrs(host: &str) -> Result<Vec<SocketAddr>, std::
         if is_ip_blocked(addr.ip()) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "DNS resolved `{host}` to blocked IP address {}",
-                    addr.ip()
-                ),
+                format!("DNS resolved `{host}` to blocked IP address {}", addr.ip()),
             ));
         }
     }
@@ -449,24 +459,28 @@ impl reqwest::dns::Resolve for SsrfSafeResolver {
     }
 }
 
-fn shared_ssrf_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
-            .dns_resolver(Arc::new(SsrfSafeResolver))
-            .user_agent("TyPress/0.1")
-            .build()
-            .expect("failed to build SSRF-safe HTTP client")
-    })
+fn shared_ssrf_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
+                .dns_resolver(Arc::new(SsrfSafeResolver))
+                .user_agent(concat!("TyPress/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .map_err(|e| format!("failed to build SSRF-safe HTTP client: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 async fn fetch_with_ssrf_guard(
     mut current_url: Url,
     allowed_hosts: &[String],
 ) -> Result<(String, Vec<u8>), String> {
-    let client = shared_ssrf_client();
+    let client = shared_ssrf_client()?;
 
     for hop in 0..=MAX_REDIRECTS {
         let mut resp = client
@@ -495,10 +509,12 @@ async fn fetch_with_ssrf_guard(
             return Err(format!("HTTP status {}", resp.status()));
         }
 
-        if let Some(len) = resp.content_length() {
-            if len as usize > MAX_IMAGE_BYTES {
-                return Err(format!("image exceeds max size ({len} > {MAX_IMAGE_BYTES})"));
-            }
+        if let Some(len) = resp.content_length()
+            && len > MAX_IMAGE_BYTES as u64
+        {
+            return Err(format!(
+                "image exceeds max size ({len} > {MAX_IMAGE_BYTES})"
+            ));
         }
 
         let content_type = resp
@@ -536,8 +552,9 @@ async fn fetch_with_ssrf_guard(
             return Err("empty image response".to_string());
         }
 
-        let ext = detect_image_magic(&buf)
-            .ok_or_else(|| "response bytes are not a valid supported image (PNG/JPEG/GIF/WebP/SVG)".to_string())?;
+        let ext = detect_image_magic(&buf).ok_or_else(|| {
+            "response bytes are not a valid supported image (PNG/JPEG/GIF/WebP/SVG)".to_string()
+        })?;
 
         return Ok((ext.to_string(), buf));
     }
@@ -620,22 +637,22 @@ fn sha256_hex(input: &str) -> String {
 fn load_from_cache(dir: &Path, hash: &str) -> Option<(String, Vec<u8>)> {
     for ext in KNOWN_IMAGE_EXTS {
         let path = dir.join(format!("{hash}.{ext}"));
-        if path.is_file() {
-            if let Ok(data) = fs::read(&path) {
-                if !data.is_empty() && data.len() <= MAX_IMAGE_BYTES {
-                    if let Some(detected_ext) = detect_image_magic(&data) {
-                        // Best-effort touch mtime so LRU retains recently used images.
-                        touch_file_mtime(&path);
-                        return Some((detected_ext.to_string(), data));
-                    } else {
-                        // Self-heal: remove corrupted or non-image cached entries (e.g. cached HTML).
-                        tracing::warn!(
-                            path = %path.display(),
-                            "removing invalid non-image file from img-cache"
-                        );
-                        let _ = fs::remove_file(&path);
-                    }
-                }
+        if path.is_file()
+            && let Ok(data) = fs::read(&path)
+            && !data.is_empty()
+            && data.len() <= MAX_IMAGE_BYTES
+        {
+            if let Some(detected_ext) = detect_image_magic(&data) {
+                // Best-effort touch mtime so LRU retains recently used images.
+                touch_file_mtime(&path);
+                return Some((detected_ext.to_string(), data));
+            } else {
+                // Self-heal: remove corrupted or non-image cached entries (e.g. cached HTML).
+                tracing::warn!(
+                    path = %path.display(),
+                    "removing invalid non-image file from img-cache"
+                );
+                let _ = fs::remove_file(&path);
             }
         }
     }
@@ -748,7 +765,9 @@ mod tests {
     fn test_extract_pic_urls_caps_at_max() {
         let mut src = String::new();
         for i in 0..45 {
-            src.push_str(&format!("#pic(\"https://img.saulchen.com/file/{i}.png\")\n"));
+            src.push_str(&format!(
+                "#pic(\"https://img.saulchen.com/file/{i}.png\")\n"
+            ));
         }
         let urls = extract_pic_urls(&src);
         assert_eq!(urls.len(), MAX_REMOTE_IMAGES);
@@ -808,7 +827,13 @@ mod tests {
         }
 
         // Public IPv4 allowed
-        let public_v4 = ["1.1.1.1", "8.8.8.8", "104.21.10.5", "172.32.0.1", "100.63.255.255"];
+        let public_v4 = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "104.21.10.5",
+            "172.32.0.1",
+            "100.63.255.255",
+        ];
         for s in public_v4 {
             let ip: IpAddr = s.parse().unwrap();
             assert!(!is_ip_blocked(ip), "expected {s} to be allowed");
@@ -829,6 +854,10 @@ mod tests {
             "::ffff:100.64.0.1",
             "64:ff9b::1.1.1.1",
             "2001:db8::1",
+            "2001:0000::1",
+            "2001:0002:0000::1",
+            "2001:10::1",
+            "2001:20::1",
         ];
         for s in blocked_v6 {
             let ip: IpAddr = s.parse().unwrap();
@@ -836,7 +865,11 @@ mod tests {
         }
 
         // Public IPv6 allowed (including IPv4-mapped public IP)
-        let public_v6 = ["2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:1.1.1.1"];
+        let public_v6 = [
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "::ffff:1.1.1.1",
+        ];
         for s in public_v6 {
             let ip: IpAddr = s.parse().unwrap();
             assert!(!is_ip_blocked(ip), "expected {s} to be allowed");
@@ -871,15 +904,24 @@ mod tests {
             detect_image_magic(b"<!doctype html><html><body><svg></svg></body></html>"),
             None
         );
-        assert_eq!(detect_image_magic(b"<html><body>Not Found</body></html>"), None);
+        assert_eq!(
+            detect_image_magic(b"<html><body>Not Found</body></html>"),
+            None
+        );
         assert_eq!(detect_image_magic(b"{\"error\":\"not found\"}"), None);
         assert_eq!(detect_image_magic(b""), None);
 
         // Real image magic bytes
-        assert_eq!(detect_image_magic(b"\x89PNG\r\n\x1a\n\x00\x00"), Some("png"));
+        assert_eq!(
+            detect_image_magic(b"\x89PNG\r\n\x1a\n\x00\x00"),
+            Some("png")
+        );
         assert_eq!(detect_image_magic(b"\xff\xd8\xff\xe0JFIF"), Some("jpg"));
         assert_eq!(detect_image_magic(b"GIF89a..."), Some("gif"));
-        assert_eq!(detect_image_magic(b"RIFF\x24\x00\x00\x00WEBPVP8 "), Some("webp"));
+        assert_eq!(
+            detect_image_magic(b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+            Some("webp")
+        );
         assert_eq!(
             detect_image_magic(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
             Some("svg")
@@ -916,9 +958,12 @@ mod tests {
             .expect_err("loopback IPv6 must be rejected");
         assert_eq!(err_v6.kind(), std::io::ErrorKind::PermissionDenied);
 
-        let c1 = shared_ssrf_client() as *const reqwest::Client;
-        let c2 = shared_ssrf_client() as *const reqwest::Client;
-        assert_eq!(c1, c2, "shared SSRF HTTP client must be initialized once and reused");
+        let c1 = shared_ssrf_client().expect("shared client") as *const reqwest::Client;
+        let c2 = shared_ssrf_client().expect("shared client") as *const reqwest::Client;
+        assert_eq!(
+            c1, c2,
+            "shared SSRF HTTP client must be initialized once and reused"
+        );
     }
 
     #[tokio::test]

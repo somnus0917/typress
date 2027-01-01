@@ -1,10 +1,11 @@
-use axum::extract::{Path, State};
+use axum::Router;
+use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
 use rust_embed::RustEmbed;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::AppState;
@@ -12,6 +13,11 @@ use crate::AppState;
 #[derive(RustEmbed)]
 #[folder = "static/"]
 struct StaticAssets;
+
+#[derive(Debug, Deserialize)]
+struct StaticAssetQuery {
+    v: Option<String>,
+}
 
 /// Compute a deterministic 12-char hex SHA-256 fingerprint across all embedded static assets.
 pub fn assets_fingerprint() -> String {
@@ -39,9 +45,19 @@ pub fn router() -> Router<AppState> {
         .route("/admin/{*path}", get(serve_admin_spa))
 }
 
-async fn serve_static(Path(path): Path<String>, headers: HeaderMap) -> Response {
+async fn serve_static(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    Query(query): Query<StaticAssetQuery>,
+    headers: HeaderMap,
+) -> Response {
     let cleaned = path.trim_start_matches('/');
-    serve_embedded(cleaned, "public, max-age=86400", &headers)
+    let cache_control = if query.v.as_deref() == Some(state.asset_version.as_str()) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=86400"
+    };
+    serve_embedded(cleaned, cache_control, &headers)
 }
 
 async fn serve_admin_index(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -83,10 +99,19 @@ fn serve_admin_html(asset_version: &str, headers: &HeaderMap) -> Response {
                     &format!("href=\"/static/admin/admin.css?v={asset_version}\""),
                 )
                 .replace(
+                    "src=\"/static/admin/theme-init.js\"",
+                    &format!("src=\"/static/admin/theme-init.js?v={asset_version}\""),
+                )
+                .replace(
                     "src=\"/static/admin/admin.js\"",
                     &format!("src=\"/static/admin/admin.js?v={asset_version}\""),
                 );
-            serve_bytes(html.as_bytes(), "text/html; charset=utf-8", "no-cache", headers)
+            serve_bytes(
+                html.as_bytes(),
+                "text/html; charset=utf-8",
+                "no-cache",
+                headers,
+            )
         }
         None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
     }

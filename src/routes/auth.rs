@@ -7,9 +7,9 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::AppState;
 use crate::auth;
 use crate::db::queries;
-use crate::AppState;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -28,6 +28,7 @@ struct LoginRequest {
 struct AuthMeResponse {
     authenticated: bool,
     username: Option<String>,
+    csrf_token: Option<String>,
 }
 
 async fn login(
@@ -36,6 +37,14 @@ async fn login(
     headers: HeaderMap,
     Json(payload): Json<LoginRequest>,
 ) -> Response {
+    if !auth::verify_same_origin(&headers, state.config.trust_proxy_headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Cross-origin request rejected" })),
+        )
+            .into_response();
+    }
+
     let peer_ip = extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0.ip());
@@ -81,12 +90,15 @@ async fn login(
     match auth::create_session(&state.pool, state.config.session_ttl_hours).await {
         Ok((token, _session)) => {
             let max_age_secs = state.config.session_ttl_hours.saturating_mul(3600);
-            let cookie = auth::build_session_cookie(&token, max_age_secs, state.config.cookie_secure);
+            let cookie =
+                auth::build_session_cookie(&token, max_age_secs, state.config.cookie_secure);
+            let csrf_token = auth::derive_csrf_token(&token);
             let mut resp = (
                 StatusCode::OK,
                 Json(json!({
                     "authenticated": true,
                     "username": state.config.admin_username,
+                    "csrf_token": csrf_token,
                 })),
             )
                 .into_response();
@@ -107,6 +119,13 @@ async fn login(
 }
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !auth::verify_same_origin(&headers, state.config.trust_proxy_headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Cross-origin request rejected" })),
+        )
+            .into_response();
+    }
     if !auth::verify_csrf_header(&headers) {
         return (
             StatusCode::FORBIDDEN,
@@ -117,6 +136,17 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
 
     if let Some(token) = auth::extract_session_token_from_headers(&headers) {
         let token_hash = auth::hash_session_token(&token);
+        let session_valid = matches!(
+            queries::get_valid_session(&state.pool, &token_hash).await,
+            Ok(Some(_))
+        );
+        if session_valid && !auth::verify_csrf_token(&headers, &token) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Missing or invalid X-CSRF-Token header" })),
+            )
+                .into_response();
+        }
         if let Err(err) = queries::delete_session(&state.pool, &token_hash).await {
             tracing::warn!(error = %err, "Failed to delete session during logout");
         }
@@ -131,17 +161,22 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
 }
 
 async fn me(State(state): State<AppState>, headers: HeaderMap) -> Json<AuthMeResponse> {
-    let authenticated = match auth::extract_session_token_from_headers(&headers) {
+    let valid_token = match auth::extract_session_token_from_headers(&headers) {
         Some(token) => {
             let token_hash = auth::hash_session_token(&token);
-            matches!(
+            if matches!(
                 queries::get_valid_session(&state.pool, &token_hash).await,
                 Ok(Some(_))
-            )
+            ) {
+                Some(token)
+            } else {
+                None
+            }
         }
-        None => false,
+        None => None,
     };
 
+    let authenticated = valid_token.is_some();
     Json(AuthMeResponse {
         authenticated,
         username: if authenticated {
@@ -149,5 +184,6 @@ async fn me(State(state): State<AppState>, headers: HeaderMap) -> Json<AuthMeRes
         } else {
             None
         },
+        csrf_token: valid_token.as_deref().map(auth::derive_csrf_token),
     })
 }

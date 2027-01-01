@@ -6,16 +6,15 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::Context;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
 pub async fn init_pool(db_path: &Path) -> anyhow::Result<SqlitePool> {
-    if let Some(parent) = db_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create database directory {}", parent.display())
-            })?;
-        }
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create database directory {}", parent.display()))?;
     }
 
     let url = format!("sqlite://{}", db_path.to_string_lossy());
@@ -30,7 +29,12 @@ pub async fn init_pool(db_path: &Path) -> anyhow::Result<SqlitePool> {
         .max_connections(8)
         .connect_with(options)
         .await
-        .with_context(|| format!("failed to connect to sqlite database at {}", db_path.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to connect to sqlite database at {}",
+                db_path.display()
+            )
+        })?;
 
     sqlx::migrate!("./migrations")
         .run(&pool)

@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::time::{Duration as StdDuration, Instant};
 
+use argon2::Argon2;
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::Argon2;
-use axum::http::header::{COOKIE, HeaderMap};
 use axum::http::Method;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use axum::http::header::{COOKIE, HeaderMap};
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -19,6 +19,7 @@ use crate::db::queries;
 pub const SESSION_COOKIE_NAME: &str = "typress_session";
 pub const CSRF_HEADER_NAME: &str = "x-requested-with";
 pub const CSRF_HEADER_VALUE: &str = "typress";
+pub const CSRF_TOKEN_HEADER_NAME: &str = "x-csrf-token";
 pub const ADMIN_PASSWORD_HASH_SETTING: &str = "admin_password_hash";
 
 const LOGIN_RATE_LIMIT_WINDOW: StdDuration = StdDuration::from_secs(300);
@@ -97,15 +98,15 @@ impl LoginRateLimiter {
             list.retain(|ts| now.saturating_duration_since(*ts) < window);
             !list.is_empty()
         });
-        if !self.attempts.contains_key(key) && self.attempts.len() >= self.max_keys {
-            if let Some(oldest_key) = self
+        if !self.attempts.contains_key(key)
+            && self.attempts.len() >= self.max_keys
+            && let Some(oldest_key) = self
                 .attempts
                 .iter()
                 .min_by_key(|(_, list)| list.last().copied().unwrap_or(now))
                 .map(|(k, _)| k.clone())
-            {
-                self.attempts.remove(&oldest_key);
-            }
+        {
+            self.attempts.remove(&oldest_key);
         }
         self.attempts.entry(key.to_string()).or_default().push(now);
     }
@@ -129,13 +130,14 @@ pub fn extract_client_key_with_peer(
         {
             return ip.chars().take(128).collect();
         }
-        if let Some(xff) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+            && let Some(first) = xff
+                .split(',')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
-            if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-                return first.chars().take(128).collect();
-            }
+            return first.chars().take(128).collect();
         }
     }
     peer_ip
@@ -193,10 +195,10 @@ pub async fn resolve_admin_password_hash(
         return Ok(hash);
     }
 
-    if let Some(stored) = queries::get_setting(pool, ADMIN_PASSWORD_HASH_SETTING).await? {
-        if !stored.trim().is_empty() {
-            return Ok(stored);
-        }
+    if let Some(stored) = queries::get_setting(pool, ADMIN_PASSWORD_HASH_SETTING).await?
+        && !stored.trim().is_empty()
+    {
+        return Ok(stored);
     }
 
     let generated = generate_random_password(16);
@@ -224,7 +226,153 @@ pub fn hash_session_token(token: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-pub async fn create_session(pool: &SqlitePool, ttl_hours: i64) -> anyhow::Result<(String, Session)> {
+/// Derive a deterministic per-session CSRF token from the session token.
+pub fn derive_csrf_token(session_token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"typress-csrf-v1\0");
+    hasher.update(session_token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn verify_csrf_token(headers: &HeaderMap, session_token: &str) -> bool {
+    let Some(provided) = headers
+        .get(CSRF_TOKEN_HEADER_NAME)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let expected = derive_csrf_token(session_token);
+    constant_time_eq(provided.as_bytes(), expected.as_bytes())
+}
+
+fn normalize_host_header(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if let Some(stripped) = lower.strip_suffix(":80")
+        && !stripped.contains(':')
+    {
+        return stripped.to_string();
+    }
+    if let Some(stripped) = lower.strip_suffix(":443")
+        && !stripped.contains(':')
+    {
+        return stripped.to_string();
+    }
+    if let Some(stripped) = lower.strip_suffix(":80")
+        && stripped.starts_with('[')
+        && stripped.ends_with(']')
+    {
+        return stripped.to_string();
+    }
+    if let Some(stripped) = lower.strip_suffix(":443")
+        && stripped.starts_with('[')
+        && stripped.ends_with(']')
+    {
+        return stripped.to_string();
+    }
+    lower
+}
+
+fn url_authority_normalized(url: &url::Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    match url.port() {
+        Some(port) => Some(format!("{host}:{port}")),
+        None => Some(host),
+    }
+}
+
+/// Verify that browser `Sec-Fetch-Site`, `Origin`, or `Referer` headers match the request host.
+/// Non-browser requests without any of those headers are permitted (and still protected by
+/// `X-Requested-With` + per-session `X-CSRF-Token`).
+pub fn verify_same_origin(headers: &HeaderMap, trust_proxy_headers: bool) -> bool {
+    if let Some(sfs) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        && sfs.eq_ignore_ascii_case("cross-site")
+    {
+        return false;
+    }
+
+    let target_host = if trust_proxy_headers {
+        headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                headers
+                    .get(axum::http::header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    } else {
+        headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    .map(normalize_host_header);
+
+    if let Some(origin_raw) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        if origin_raw.eq_ignore_ascii_case("null") {
+            return false;
+        }
+        let Ok(parsed) = url::Url::parse(origin_raw) else {
+            return false;
+        };
+        let Some(origin_auth) = url_authority_normalized(&parsed) else {
+            return false;
+        };
+        if let Some(target) = target_host {
+            return normalize_host_header(&origin_auth) == target;
+        }
+        return true;
+    }
+
+    if let Some(referer_raw) = headers
+        .get(axum::http::header::REFERER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        let Ok(parsed) = url::Url::parse(referer_raw) else {
+            return false;
+        };
+        let Some(ref_auth) = url_authority_normalized(&parsed) else {
+            return false;
+        };
+        if let Some(target) = target_host {
+            return normalize_host_header(&ref_auth) == target;
+        }
+        return true;
+    }
+
+    true
+}
+
+pub async fn create_session(
+    pool: &SqlitePool,
+    ttl_hours: i64,
+) -> anyhow::Result<(String, Session)> {
     let token = generate_session_token();
     let token_hash = hash_session_token(&token);
     let expires_at = (Utc::now() + Duration::hours(ttl_hours.max(1))).to_rfc3339();
@@ -258,12 +406,12 @@ pub fn extract_session_token_from_headers(headers: &HeaderMap) -> Option<String>
         };
         for pair in cookie_str.split(';') {
             let trimmed = pair.trim();
-            if let Some((name, value)) = trimmed.split_once('=') {
-                if name.trim() == SESSION_COOKIE_NAME {
-                    let val = value.trim();
-                    if !val.is_empty() {
-                        return Some(val.to_string());
-                    }
+            if let Some((name, value)) = trimmed.split_once('=')
+                && name.trim() == SESSION_COOKIE_NAME
+            {
+                let val = value.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
                 }
             }
         }
@@ -390,7 +538,8 @@ mod tests {
 
     #[test]
     fn login_rate_limiter_evicts_oldest_key_at_capacity() {
-        let mut limiter = LoginRateLimiter::with_limits_and_capacity(StdDuration::from_secs(60), 2, 2);
+        let mut limiter =
+            LoginRateLimiter::with_limits_and_capacity(StdDuration::from_secs(60), 2, 2);
         limiter.record_failure("ip-1");
         std::thread::sleep(StdDuration::from_millis(10));
         limiter.record_failure("ip-2");
@@ -422,5 +571,99 @@ mod tests {
             extract_client_key_with_peer(&headers, None, false),
             "global"
         );
+    }
+
+    #[test]
+    fn csrf_token_derive_and_verify() {
+        let tok1 = "session-token-alpha";
+        let tok2 = "session-token-beta";
+        let csrf1 = derive_csrf_token(tok1);
+        let csrf2 = derive_csrf_token(tok2);
+        assert_eq!(csrf1.len(), 64);
+        assert_ne!(csrf1, csrf2);
+        assert_eq!(csrf1, derive_csrf_token(tok1));
+
+        let mut headers = HeaderMap::new();
+        assert!(!verify_csrf_token(&headers, tok1));
+
+        headers.insert(
+            CSRF_TOKEN_HEADER_NAME,
+            HeaderValue::from_str(&csrf2).unwrap(),
+        );
+        assert!(!verify_csrf_token(&headers, tok1));
+
+        headers.insert(
+            CSRF_TOKEN_HEADER_NAME,
+            HeaderValue::from_str(&csrf1).unwrap(),
+        );
+        assert!(verify_csrf_token(&headers, tok1));
+    }
+
+    #[test]
+    fn same_origin_checks_sec_fetch_origin_referer_and_proxy_host() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("blog.example.com"),
+        );
+        // Non-browser client without Origin/Referer/Sec-Fetch-Site passes.
+        assert!(verify_same_origin(&h, true));
+
+        // Cross-site Sec-Fetch-Site rejected immediately.
+        h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(!verify_same_origin(&h, true));
+        h.remove("sec-fetch-site");
+
+        // Matching Origin (including default :443 normalization) passes.
+        h.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("https://blog.example.com"),
+        );
+        assert!(verify_same_origin(&h, true));
+
+        h.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("blog.example.com:443"),
+        );
+        assert!(verify_same_origin(&h, true));
+
+        // Origin mismatch and null Origin rejected.
+        h.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("https://evil.example.net"),
+        );
+        assert!(!verify_same_origin(&h, true));
+
+        h.insert(axum::http::header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(!verify_same_origin(&h, true));
+
+        // X-Forwarded-Host honoured only when trust_proxy_headers is true.
+        h.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("127.0.0.1:3000"),
+        );
+        h.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("public.example.com, internal.proxy"),
+        );
+        h.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("https://public.example.com"),
+        );
+        assert!(verify_same_origin(&h, true));
+        assert!(!verify_same_origin(&h, false));
+
+        // Referer fallback when Origin is absent.
+        h.remove(axum::http::header::ORIGIN);
+        h.insert(
+            axum::http::header::REFERER,
+            HeaderValue::from_static("https://public.example.com/admin"),
+        );
+        assert!(verify_same_origin(&h, true));
+        h.insert(
+            axum::http::header::REFERER,
+            HeaderValue::from_static("https://evil.example.net/attack"),
+        );
+        assert!(!verify_same_origin(&h, true));
     }
 }

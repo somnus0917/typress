@@ -1,5 +1,5 @@
 # Stage 1: Build binary
-FROM rust:1-slim-bookworm AS builder
+FROM rust:1.100-slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
@@ -36,9 +36,10 @@ RUN touch src/lib.rs src/main.rs \
 # Stage 2: Minimal runtime image with CJK & emoji fonts for Typst PDF / SVG frames
 FROM debian:bookworm-slim
 
+# Keep sqlite3 for scripts/backup-db.sh WAL-safe online `.backup` snapshots.
+# curl is omitted because the binary provides a lightweight `--healthcheck` flag.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    curl \
     fontconfig \
     fonts-noto-cjk \
     fonts-noto-color-emoji \
@@ -62,6 +63,6 @@ VOLUME ["/data"]
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:3000/healthz || exit 1
+    CMD ["/usr/local/bin/typress", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/typress"]

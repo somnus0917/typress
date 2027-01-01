@@ -1,1236 +1,277 @@
-// TyPress Zero-Node.js Admin SPA (Native ES Modules + CodeMirror 6 dynamic import w/ fallback)
-
-const CSRF_HEADER = { 'X-Requested-With': 'typress' };
-const MASKED_SECRET = '••••••••';
-
-const PREVIEW_CUSTOM_CSS_ID = 'typress-preview-custom-css';
-
-const state = {
-  user: null,
-  route: 'posts',
-  editingPostId: null,
-  postsQuery: { status: '', kind: '', tag: '', q: '', page: 1, per_page: 20 },
-  editorInstance: null,
-  previewTimer: null,
-  draftSaveTimer: null,
-  recompileTimer: null,
-  dirty: false,
-  lastHash: window.location.hash || '#/posts',
-  keydownCleanup: null,
-  shellCleanup: null,
-};
-
-const appEl = document.getElementById('app');
-const toastEl = document.getElementById('toast-container');
-
-// ---------------------------------------------------------------------------
-// Utilities
-// ---------------------------------------------------------------------------
-
-function esc(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function toast(message, kind = 'info', duration = 3200) {
-  const el = document.createElement('div');
-  const kindClass = kind === 'error'
-    ? ' is-error'
-    : kind === 'success'
-      ? ' is-success'
-      : kind === 'warning'
-        ? ' is-warning'
-        : '';
-  el.className = `toast${kindClass}`;
-  el.textContent = message;
-  toastEl.appendChild(el);
-  window.setTimeout(() => {
-    el.remove();
-  }, duration);
-}
-
-function slugify(input) {
-  return String(input || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 80);
-}
-
-function formatDate(iso) {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16).replace('T', ' ');
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function toLocalDatetimeInput(iso) {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function fromLocalDatetimeInput(val) {
-  if (!val || !String(val).trim()) return null;
-  const d = new Date(String(val).trim());
-  if (Number.isNaN(d.getTime())) return null;
-  return d.toISOString();
-}
-
-function getPublicUrl(slug, kind) {
-  const encoded = encodeURIComponent(slug || '');
-  return kind === 'page' ? `/${encoded}` : `/posts/${encoded}`;
-}
-
-function isScheduledPost(p) {
-  if (!p || p.status !== 'published' || !p.published_at) return false;
-  const t = new Date(p.published_at).getTime();
-  return !Number.isNaN(t) && t > Date.now();
-}
-
-async function copyTextToClipboard(text) {
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {}
-  }
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.setAttribute('readonly', '');
-  ta.style.position = 'fixed';
-  ta.style.top = '-9999px';
-  ta.style.left = '-9999px';
-  ta.style.opacity = '0';
-  document.body.appendChild(ta);
-  ta.focus();
-  ta.select();
-  let ok = false;
-  try {
-    ok = document.execCommand('copy');
-  } catch {}
-  document.body.removeChild(ta);
-  return ok;
-}
-
-function toggleTheme() {
-  const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
-  const next = cur === 'dark' ? 'light' : 'dark';
-  document.documentElement.setAttribute('data-theme', next);
-  try {
-    localStorage.setItem('typress-theme', next);
-  } catch {}
-}
-
-function updatePreviewCustomCss(css) {
-  let styleEl = document.getElementById(PREVIEW_CUSTOM_CSS_ID);
-  if (!styleEl) {
-    styleEl = document.createElement('style');
-    styleEl.id = PREVIEW_CUSTOM_CSS_ID;
-    document.head.appendChild(styleEl);
-  }
-  if (styleEl.textContent !== css) {
-    styleEl.textContent = css;
-  }
-}
-
-function removePreviewCustomCss() {
-  document.getElementById(PREVIEW_CUSTOM_CSS_ID)?.remove();
-}
-
-async function apiFetch(url, options = {}) {
-  const method = (options.method || 'GET').toUpperCase();
-  const headers = new Headers(options.headers || {});
-  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
-    headers.set('X-Requested-With', CSRF_HEADER['X-Requested-With']);
-  }
-  if (options.json !== undefined) {
-    headers.set('Content-Type', 'application/json');
-  }
-  const resp = await fetch(url, {
-    credentials: 'same-origin',
-    method,
-    headers,
-    body: options.json !== undefined ? JSON.stringify(options.json) : options.body,
-  });
-
-  if (resp.status === 401 && !url.includes('/api/auth/')) {
-    state.user = null;
-    renderLogin('登录状态已过期，请重新登录');
-    throw new Error('Unauthorized');
-  }
-
-  if (options.responseType === 'blob') {
-    if (!resp.ok) {
-      let msg = `请求失败 (${resp.status})`;
-      try {
-        const errData = await resp.json();
-        if (errData && (errData.error || errData.message)) msg = errData.error || errData.message;
-      } catch {}
-      throw new Error(msg);
-    }
-    return resp.blob();
-  }
-
-  let data = null;
-  const text = await resp.text();
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = { raw: text };
-    }
-  }
-
-  if (!resp.ok) {
-    const err = new Error((data && (data.error || data.message)) || `请求失败 (${resp.status})`);
-    err.status = resp.status;
-    err.data = data;
-    throw err;
-  }
-  return data;
-}
-
-function cleanupActiveView() {
-  if (state.previewTimer) {
-    window.clearTimeout(state.previewTimer);
-    state.previewTimer = null;
-  }
-  if (state.draftSaveTimer) {
-    window.clearTimeout(state.draftSaveTimer);
-    state.draftSaveTimer = null;
-  }
-  if (state.recompileTimer) {
-    window.clearTimeout(state.recompileTimer);
-    state.recompileTimer = null;
-  }
-  if (state.keydownCleanup) {
-    state.keydownCleanup();
-    state.keydownCleanup = null;
-  }
-  if (state.editorInstance && typeof state.editorInstance.destroy === 'function') {
-    state.editorInstance.destroy();
-  }
-  state.editorInstance = null;
-  state.dirty = false;
-  removePreviewCustomCss();
-}
-
-// ---------------------------------------------------------------------------
-// Image Upload Helper
-// ---------------------------------------------------------------------------
-
-async function uploadImageFile(file) {
-  const form = new FormData();
-  form.append('file', file, file.name || 'image.png');
-  const data = await apiFetch('/api/admin/upload-image', {
-    method: 'POST',
-    body: form,
-  });
-  return data;
-}
-
-function extractImageFilesFromDataTransfer(dt) {
-  if (!dt) return [];
-  const files = [];
-  if (dt.files && dt.files.length) {
-    for (const f of dt.files) {
-      if (f.type && f.type.startsWith('image/')) files.push(f);
-    }
-  }
-  if (!files.length && dt.items && dt.items.length) {
-    for (const item of dt.items) {
-      if (item.kind === 'file' && item.type && item.type.startsWith('image/')) {
-        const f = item.getAsFile();
-        if (f) files.push(f);
-      }
-    }
-  }
-  return files;
-}
-
-// ---------------------------------------------------------------------------
-// CodeMirror 6 Dynamic ESM Loader + Enhanced Textarea Fallback
-// ---------------------------------------------------------------------------
-
-function withTimeout(promise, ms) {
-  return new Promise((resolve, reject) => {
-    const t = window.setTimeout(() => reject(new Error('timeout')), ms);
-    promise.then(
-      (v) => { window.clearTimeout(t); resolve(v); },
-      (e) => { window.clearTimeout(t); reject(e); }
-    );
-  });
-}
-
-let cmModulesPromise = null;
-let cmLoadFailed = false;
-
-async function tryLoadCodeMirror() {
-  if (cmLoadFailed) return null;
-  if (cmModulesPromise) return cmModulesPromise;
-  cmModulesPromise = (async () => {
-    const mod = await import('/static/admin/vendor/cm6-typst.js');
-    return {
-      cmState: mod.cmState,
-      cmView: mod.cmView,
-      cmCommands: mod.cmCommands,
-      bracketMatching: mod.bracketMatching,
-      typstLanguageExtension: mod.typstLanguageExtension,
-    };
-  })();
-  try {
-    return await cmModulesPromise;
-  } catch {
-    cmLoadFailed = true;
-    cmModulesPromise = null;
-    return null;
-  }
-}
-
-function attachImageDropAndPaste(host, editorApi, onUploadStatus) {
-  const handleFiles = async (files) => {
-    if (!files.length) return;
-    for (const file of files) {
-      onUploadStatus?.(`正在上传 ${file.name || '图片'}…`);
-      try {
-        const res = await uploadImageFile(file);
-        const snippet = res.snippet || `#pic("${res.url}", alt: "${file.name || 'image'}")`;
-        editorApi.insertAtCursor(snippet + '\n');
-        toast('图片已上传并插入', 'success');
-      } catch (err) {
-        toast(`图片上传失败：${err.message}`, 'error');
-      } finally {
-        onUploadStatus?.('');
-      }
-    }
-  };
-
-  host.addEventListener('paste', (e) => {
-    const files = extractImageFilesFromDataTransfer(e.clipboardData);
-    if (files.length) {
-      e.preventDefault();
-      handleFiles(files);
-    }
-  });
-
-  host.addEventListener('dragover', (e) => {
-    if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
-      e.preventDefault();
-      host.classList.add('is-drop-target');
-    }
-  });
-
-  host.addEventListener('dragleave', (e) => {
-    if (e.target === host) host.classList.remove('is-drop-target');
-  });
-
-  host.addEventListener('drop', (e) => {
-    host.classList.remove('is-drop-target');
-    const files = extractImageFilesFromDataTransfer(e.dataTransfer);
-    if (files.length) {
-      e.preventDefault();
-      handleFiles(files);
-    }
-  });
-
-  return handleFiles;
-}
-
-function createTextareaEditor(host, { value, placeholder, onChange, onSave }) {
-  const ta = document.createElement('textarea');
-  ta.className = 'textarea textarea-mono';
-  ta.value = value || '';
-  ta.spellcheck = false;
-  if (placeholder) ta.placeholder = placeholder;
-  host.innerHTML = '';
-  host.appendChild(ta);
-
-  let composing = false;
-  ta.addEventListener('compositionstart', () => { composing = true; });
-  ta.addEventListener('compositionend', () => { composing = false; });
-
-  ta.addEventListener('input', () => {
-    onChange?.(ta.value);
-  });
-
-  ta.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-      e.preventDefault();
-      e.stopPropagation();
-      onSave?.();
-      return;
-    }
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      const start = ta.selectionStart;
-      const end = ta.selectionEnd;
-      const val = ta.value;
-      if (e.shiftKey) {
-        const lineStart = val.lastIndexOf('\n', start - 1) + 1;
-        if (val.slice(lineStart, lineStart + 2) === '  ') {
-          ta.value = val.slice(0, lineStart) + val.slice(lineStart + 2);
-          ta.selectionStart = Math.max(lineStart, start - 2);
-          ta.selectionEnd = Math.max(lineStart, end - 2);
-          onChange?.(ta.value);
-        }
-      } else {
-        ta.value = val.slice(0, start) + '  ' + val.slice(end);
-        ta.selectionStart = ta.selectionEnd = start + 2;
-        onChange?.(ta.value);
-      }
-    }
-  });
-
-  return {
-    kind: 'textarea',
-    getValue: () => ta.value,
-    setValue: (v) => { ta.value = v || ''; },
-    getSelection: () => ({
-      start: ta.selectionStart ?? 0,
-      end: ta.selectionEnd ?? 0,
-    }),
-    isFocused: () => document.activeElement === ta,
-    getScrollTop: () => ta.scrollTop,
-    isComposing: () => composing,
-    onCompositionEnd: (cb) => ta.addEventListener('compositionend', cb, { once: true }),
-    insertAtCursor: (text) => {
-      const start = ta.selectionStart ?? ta.value.length;
-      const end = ta.selectionEnd ?? ta.value.length;
-      ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
-      const nextPos = start + text.length;
-      ta.selectionStart = ta.selectionEnd = nextPos;
-      ta.focus();
-      onChange?.(ta.value);
-    },
-    jumpTo: (line, column = 1) => {
-      const targetLine = Math.max(1, Number(line) || 1);
-      const targetCol = Math.max(1, Number(column) || 1);
-      const lines = ta.value.split('\n');
-      const clampedLine = Math.min(targetLine, lines.length);
-      let offset = 0;
-      for (let i = 0; i < clampedLine - 1; i++) {
-        offset += lines[i].length + 1;
-      }
-      const lineText = lines[clampedLine - 1] || '';
-      const colOffset = Math.min(targetCol - 1, lineText.length);
-      const pos = offset + colOffset;
-      ta.focus();
-      ta.setSelectionRange(pos, pos);
-      const cs = window.getComputedStyle(ta);
-      const lh = parseFloat(cs.lineHeight) || 20;
-      ta.scrollTop = Math.max(0, (clampedLine - 1) * lh - ta.clientHeight * 0.35);
-    },
-    destroy: () => { ta.remove(); },
-  };
-}
-
-function createCodeEditor(host, { value, placeholder, onChange, onSave, enableUpload, onUploadStatus, onEngineReady }) {
-  // Render fallback textarea immediately and return synchronously so initial preview never blocks on CDN
-  let destroyed = false;
-  let active = createTextareaEditor(host, { value, placeholder, onChange, onSave });
-
-  const proxy = {
-    getValue: () => active.getValue(),
-    setValue: (v) => active.setValue(v),
-    insertAtCursor: (text) => active.insertAtCursor(text),
-    jumpTo: (line, column) => active.jumpTo?.(line, column),
-    destroy: () => {
-      destroyed = true;
-      active.destroy();
-    },
-    get kind() { return active.kind; },
-  };
-
-  let handleUploadFiles = null;
-  if (enableUpload) {
-    handleUploadFiles = attachImageDropAndPaste(host, proxy, onUploadStatus);
-  }
-  proxy.uploadFiles = (files) => handleUploadFiles?.(files);
-
-  // Attempt dynamic ESM import of CodeMirror 6 in background
-  tryLoadCodeMirror().then((cm) => {
-    if (!cm || destroyed || !host.isConnected) return;
-
-    const upgradeToCm = () => {
-      if (destroyed || !host.isConnected) return;
-      try {
-        const currentValue = active.getValue();
-        const wasFocused = typeof active.isFocused === 'function' ? active.isFocused() : false;
-        const sel = typeof active.getSelection === 'function'
-          ? active.getSelection()
-          : { start: 0, end: 0 };
-        const scrollTop = typeof active.getScrollTop === 'function' ? active.getScrollTop() : 0;
-
-        const clamp = (n) => Math.max(0, Math.min(n, currentValue.length));
-        const anchor = clamp(sel.start);
-        const head = clamp(sel.end);
-
-        const { cmState, cmView, cmCommands, bracketMatching, typstLanguageExtension } = cm;
-        const langExts = typstLanguageExtension ? typstLanguageExtension() : [];
-        const extensions = [
-          cmView.lineNumbers(),
-          cmView.highlightActiveLine(),
-          cmView.highlightActiveLineGutter?.(),
-          bracketMatching?.(),
-          ...langExts,
-          cmView.EditorView.lineWrapping,
-          cmCommands.history(),
-          cmView.EditorView.domEventHandlers({
-            keydown(e) {
-              if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-                e.preventDefault();
-                e.stopPropagation();
-                onSave?.();
-                return true;
-              }
-              return false;
-            },
-          }),
-          cmView.keymap.of([
-            cmCommands.indentWithTab,
-            ...cmCommands.defaultKeymap,
-            ...cmCommands.historyKeymap,
-          ]),
-          cmView.EditorView.updateListener.of((update) => {
-            if (update.docChanged) {
-              onChange?.(update.state.doc.toString());
-            }
-          }),
-          cmView.EditorView.theme({
-            '&': { height: '100%', backgroundColor: 'transparent' },
-            '.cm-gutters': {
-              backgroundColor: 'var(--admin-surface-alt)',
-              borderRight: '1px solid var(--admin-border)',
-              color: 'var(--admin-text-muted)',
-            },
-            '.cm-content': { padding: '12px 0' },
-          }),
-        ].filter(Boolean);
-
-        const docState = cmState.EditorState.create({
-          doc: currentValue,
-          selection: { anchor, head },
-          extensions,
-        });
-
-        active.destroy();
-        const view = new cmView.EditorView({ state: docState, parent: host });
-
-        if (scrollTop > 0 && view.scrollDOM) {
-          view.scrollDOM.scrollTop = scrollTop;
-        }
-        if (wasFocused) {
-          view.focus();
-        }
-
-        active = {
-          kind: 'codemirror6',
-          getValue: () => view.state.doc.toString(),
-          setValue: (v) => {
-            view.dispatch({
-              changes: { from: 0, to: view.state.doc.length, insert: v || '' },
-            });
-          },
-          insertAtCursor: (text) => {
-            const range = view.state.selection.main;
-            view.dispatch({
-              changes: { from: range.from, to: range.to, insert: text },
-              selection: { anchor: range.from + text.length },
-            });
-            view.focus();
-          },
-          jumpTo: (line, column = 1) => {
-            const doc = view.state.doc;
-            const clampedLine = Math.max(1, Math.min(Number(line) || 1, doc.lines));
-            const lineInfo = doc.line(clampedLine);
-            const colOffset = Math.max(0, Math.min((Number(column) || 1) - 1, lineInfo.length));
-            const pos = lineInfo.from + colOffset;
-            view.dispatch({
-              selection: { anchor: pos },
-              effects: cmView.EditorView.scrollIntoView(pos, { y: 'center' }),
-            });
-            view.focus();
-          },
-          destroy: () => view.destroy(),
-        };
-
-        onEngineReady?.('codemirror6');
-      } catch {
-        cmLoadFailed = true;
-      }
-    };
-
-    if (typeof active.isComposing === 'function' && active.isComposing()) {
-      active.onCompositionEnd?.(upgradeToCm);
-    } else {
-      upgradeToCm();
-    }
-  });
-
-  return proxy;
-}
-
-// ---------------------------------------------------------------------------
-// Shell & Navigation
-// ---------------------------------------------------------------------------
-
-function navigate(hash) {
-  if (window.location.hash === hash) {
-    if (state.dirty && !window.confirm('当前有未保存的更改，确定要离开吗？')) {
-      return;
-    }
-    state.dirty = false;
-    state.lastHash = hash;
-    handleRoute();
-  } else {
-    window.location.hash = hash;
-  }
-}
-
-function renderShell(activeKey, bodyHtml, { fullscreen = false } = {}) {
-  if (state.shellCleanup) {
-    state.shellCleanup();
-    state.shellCleanup = null;
-  }
-  document.body.classList.remove('admin-drawer-open');
-
-  const sectionTitleMap = {
-    posts: '文章管理',
-    new: '新建文章',
-    template: '全局模板',
-    settings: '站点设置',
-  };
-  const sectionTitle = sectionTitleMap[activeKey] || '管理后台';
-
-  appEl.innerHTML = `
+var Ee="\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022",a={user:null,csrfToken:null,route:"posts",editingPostId:null,postsQuery:{status:"",kind:"",tag:"",q:"",page:1,per_page:20},editorInstance:null,previewTimer:null,draftSaveTimer:null,recompileTimer:null,dirty:!1,lastHash:window.location.hash||"#/posts",keydownCleanup:null,shellCleanup:null},Ce=document.getElementById("app"),it=document.getElementById("toast-container"),ae={onRoute:null,onLogin:null},Oe="typress-preview-custom-css";function at(){document.getElementById(Oe)?.remove()}function Fe(t){let e=document.getElementById(Oe);e||(e=document.createElement("style"),e.id=Oe,document.head.appendChild(e)),e.textContent!==t&&(e.textContent=t)}function ne(){a.previewTimer&&(window.clearTimeout(a.previewTimer),a.previewTimer=null),a.draftSaveTimer&&(window.clearTimeout(a.draftSaveTimer),a.draftSaveTimer=null),a.recompileTimer&&(window.clearTimeout(a.recompileTimer),a.recompileTimer=null),a.keydownCleanup&&(a.keydownCleanup(),a.keydownCleanup=null),a.editorInstance&&typeof a.editorInstance.destroy=="function"&&a.editorInstance.destroy(),a.editorInstance=null,a.dirty=!1,at()}function ke(t){if(window.location.hash===t){if(a.dirty&&!window.confirm("\u5F53\u524D\u6709\u672A\u4FDD\u5B58\u7684\u66F4\u6539\uFF0C\u786E\u5B9A\u8981\u79BB\u5F00\u5417\uFF1F"))return;a.dirty=!1,a.lastHash=t,ae.onRoute?.()}else window.location.hash=t}var ft={"X-Requested-With":"typress"},vt="X-CSRF-Token";async function A(t,e={}){let r=(e.method||"GET").toUpperCase(),s=new Headers(e.headers||{});r!=="GET"&&r!=="HEAD"&&r!=="OPTIONS"&&(s.set("X-Requested-With",ft["X-Requested-With"]),a.csrfToken&&s.set(vt,a.csrfToken)),e.json!==void 0&&s.set("Content-Type","application/json");let b=await fetch(t,{credentials:"same-origin",method:r,headers:s,body:e.json!==void 0?JSON.stringify(e.json):e.body});if(b.status===401&&!t.includes("/api/auth/"))throw a.user=null,a.csrfToken=null,ae.onLogin?.("\u767B\u5F55\u72B6\u6001\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55"),new Error("Unauthorized");if(e.responseType==="blob"){if(!b.ok){let p=`\u8BF7\u6C42\u5931\u8D25 (${b.status})`;try{let L=await b.json();L&&(L.error||L.message)&&(p=L.error||L.message)}catch{}throw new Error(p)}return b.blob()}let l=null,u=await b.text();if(u)try{l=JSON.parse(u)}catch{l={raw:u}}if(!b.ok){let p=new Error(l&&(l.error||l.message)||`\u8BF7\u6C42\u5931\u8D25 (${b.status})`);throw p.status=b.status,p.data=l,p}return l}async function nt(t){let e=new FormData;return e.append("file",t,t.name||"image.png"),await A("/api/admin/upload-image",{method:"POST",body:e})}function Ve(t){if(!t)return[];let e=[];if(t.files&&t.files.length)for(let r of t.files)r.type&&r.type.startsWith("image/")&&e.push(r);if(!e.length&&t.items&&t.items.length){for(let r of t.items)if(r.kind==="file"&&r.type&&r.type.startsWith("image/")){let s=r.getAsFile();s&&e.push(s)}}return e}function i(t){return String(t??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;")}function E(t,e="info",r=3200){let s=document.createElement("div"),b=e==="error"?" is-error":e==="success"?" is-success":e==="warning"?" is-warning":"";s.className=`toast${b}`,s.textContent=t,it.appendChild(s),window.setTimeout(()=>{s.remove()},r)}function Me(t){return String(t||"").trim().toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"").slice(0,80)}function J(t){if(!t)return"\u2014";let e=new Date(t);if(Number.isNaN(e.getTime()))return String(t).slice(0,16).replace("T"," ");let r=s=>String(s).padStart(2,"0");return`${e.getFullYear()}-${r(e.getMonth()+1)}-${r(e.getDate())} ${r(e.getHours())}:${r(e.getMinutes())}`}function Te(t){if(!t)return"";let e=new Date(t);if(Number.isNaN(e.getTime()))return"";let r=s=>String(s).padStart(2,"0");return`${e.getFullYear()}-${r(e.getMonth()+1)}-${r(e.getDate())}T${r(e.getHours())}:${r(e.getMinutes())}`}function ot(t){if(!t||!String(t).trim())return null;let e=new Date(String(t).trim());return Number.isNaN(e.getTime())?null:e.toISOString()}function Se(t,e){let r=encodeURIComponent(t||"");return e==="page"?`/${r}`:`/posts/${r}`}function rt(t){if(!t||t.status!=="published"||!t.published_at)return!1;let e=new Date(t.published_at).getTime();return!Number.isNaN(e)&&e>Date.now()}async function Ae(t){if(navigator.clipboard&&typeof navigator.clipboard.writeText=="function")try{return await navigator.clipboard.writeText(t),!0}catch{}let e=document.createElement("textarea");e.value=t,e.setAttribute("readonly",""),e.style.position="fixed",e.style.top="-9999px",e.style.left="-9999px",e.style.opacity="0",document.body.appendChild(e),e.focus(),e.select();let r=!1;try{r=document.execCommand("copy")}catch{}return document.body.removeChild(e),r}function Je(){let e=(document.documentElement.getAttribute("data-theme")==="dark"?"dark":"light")==="dark"?"light":"dark";document.documentElement.setAttribute("data-theme",e);try{localStorage.setItem("typress-theme",e)}catch{}}function Le(t="",e=""){ne(),a.shellCleanup&&(a.shellCleanup(),a.shellCleanup=null),document.body.classList.remove("admin-drawer-open"),Ce.innerHTML=`
+    <div class="login-shell">
+      <div class="login-card">
+        <div class="login-brand">
+          <span class="site-brand-mark" aria-hidden="true">T</span>
+          <h1 class="login-title">TyPress \u7BA1\u7406\u540E\u53F0</h1>
+        </div>
+        <p class="login-subtitle">\u4F7F\u7528\u7BA1\u7406\u5458\u8D26\u53F7\u767B\u5F55\u4EE5\u7BA1\u7406 Typst \u6587\u7AE0\u4E0E\u6A21\u677F\u3002</p>
+        <form class="login-form" id="login-form">
+          ${t?`<div class="login-error">${i(t)}</div>`:""}
+          <div class="field">
+            <label for="login-username">\u7528\u6237\u540D</label>
+            <input class="input" id="login-username" name="username" type="text" autocomplete="username" placeholder="admin" value="${i(e)}" required>
+          </div>
+          <div class="field">
+            <label for="login-password">\u5BC6\u7801</label>
+            <input class="input" id="login-password" name="password" type="password" autocomplete="current-password" required>
+          </div>
+          <button class="btn btn-primary" type="submit" id="login-submit">\u767B\u5F55</button>
+          <a class="btn btn-ghost btn-sm" href="/">\u2190 \u8FD4\u56DE\u535A\u5BA2\u9996\u9875</a>
+        </form>
+      </div>
+    </div>
+  `;let r=document.getElementById("login-username"),s=document.getElementById("login-password");r&&!r.value.trim()?r.focus():s&&s.focus();let b=document.getElementById("login-form"),l=document.getElementById("login-submit");b.addEventListener("submit",async u=>{u.preventDefault(),l.disabled=!0,l.textContent="\u767B\u5F55\u4E2D\u2026";let p=r.value.trim(),L=s.value;try{let d=await A("/api/auth/login",{method:"POST",json:{username:p,password:L}});a.user={username:d?.username||p},a.csrfToken=d?.csrf_token||null,E("\u767B\u5F55\u6210\u529F","success"),!window.location.hash||window.location.hash==="#/login"?ke("#/posts"):(a.lastHash=window.location.hash||"#/posts",ae.onRoute?.())}catch(d){Le(d.message||"\u7528\u6237\u540D\u6216\u5BC6\u7801\u9519\u8BEF",p)}})}function le(t,e,{fullscreen:r=!1}={}){a.shellCleanup&&(a.shellCleanup(),a.shellCleanup=null),document.body.classList.remove("admin-drawer-open");let b={posts:"\u6587\u7AE0\u7BA1\u7406",new:"\u65B0\u5EFA\u6587\u7AE0",template:"\u5168\u5C40\u6A21\u677F",settings:"\u7AD9\u70B9\u8BBE\u7F6E"}[t]||"\u7BA1\u7406\u540E\u53F0";Ce.innerHTML=`
     <div class="admin-shell">
       <div class="admin-drawer-backdrop" id="admin-drawer-backdrop" aria-hidden="true"></div>
-      <aside class="admin-sidebar" id="admin-sidebar" aria-label="侧边导航">
+      <aside class="admin-sidebar" id="admin-sidebar" aria-label="\u4FA7\u8FB9\u5BFC\u822A">
         <div class="sidebar-brand-row">
           <a class="sidebar-brand" href="#/posts">
             <span class="site-brand-mark" aria-hidden="true">T</span>
             <span>TyPress</span>
           </a>
-          <button type="button" class="admin-mobile-menu-btn" id="btn-admin-menu-close" aria-label="关闭菜单">
+          <button type="button" class="admin-mobile-menu-btn" id="btn-admin-menu-close" aria-label="\u5173\u95ED\u83DC\u5355">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
           </button>
         </div>
-        <nav class="sidebar-nav" aria-label="后台导航">
-          <a class="sidebar-link${activeKey === 'posts' ? ' is-active' : ''}" href="#/posts">文章管理</a>
-          <a class="sidebar-link${activeKey === 'new' ? ' is-active' : ''}" href="#/posts/new">新建文章</a>
-          <a class="sidebar-link${activeKey === 'template' ? ' is-active' : ''}" href="#/template">全局模板</a>
-          <a class="sidebar-link${activeKey === 'settings' ? ' is-active' : ''}" href="#/settings">站点设置</a>
-          <a class="sidebar-link" href="/" target="_blank" rel="noopener">查看前台 ↗</a>
+        <nav class="sidebar-nav" aria-label="\u540E\u53F0\u5BFC\u822A">
+          <a class="sidebar-link${t==="posts"?" is-active":""}" href="#/posts">\u6587\u7AE0\u7BA1\u7406</a>
+          <a class="sidebar-link${t==="new"?" is-active":""}" href="#/posts/new">\u65B0\u5EFA\u6587\u7AE0</a>
+          <a class="sidebar-link${t==="template"?" is-active":""}" href="#/template">\u5168\u5C40\u6A21\u677F</a>
+          <a class="sidebar-link${t==="settings"?" is-active":""}" href="#/settings">\u7AD9\u70B9\u8BBE\u7F6E</a>
+          <a class="sidebar-link" href="/" target="_blank" rel="noopener">\u67E5\u770B\u524D\u53F0 \u2197</a>
         </nav>
         <div class="sidebar-footer">
-          <div class="sidebar-user">管理员：${esc(state.user?.username || 'admin')}</div>
+          <div class="sidebar-user">\u7BA1\u7406\u5458\uFF1A${i(a.user?.username||"admin")}</div>
           <div class="sidebar-footer-actions">
-            <button type="button" class="btn btn-sm btn-ghost" id="btn-admin-theme">切换主题</button>
-            <button type="button" class="btn btn-sm btn-ghost" id="btn-logout">退出</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="btn-admin-theme">\u5207\u6362\u4E3B\u9898</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="btn-logout">\u9000\u51FA</button>
           </div>
         </div>
       </aside>
       <main class="admin-main">
         <header class="admin-mobile-topbar">
-          <button type="button" class="admin-mobile-menu-btn" id="btn-admin-menu-toggle" aria-label="打开菜单" aria-expanded="false" aria-controls="admin-sidebar">
+          <button type="button" class="admin-mobile-menu-btn" id="btn-admin-menu-toggle" aria-label="\u6253\u5F00\u83DC\u5355" aria-expanded="false" aria-controls="admin-sidebar">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
           </button>
           <a class="admin-mobile-brand" href="#/posts">
             <span class="site-brand-mark" aria-hidden="true">T</span>
-            <span class="admin-mobile-title">${esc(sectionTitle)}</span>
+            <span class="admin-mobile-title">${i(b)}</span>
           </a>
-          <button type="button" class="admin-mobile-menu-btn" id="btn-admin-theme-mobile" aria-label="切换主题" title="切换主题">
+          <button type="button" class="admin-mobile-menu-btn" id="btn-admin-theme-mobile" aria-label="\u5207\u6362\u4E3B\u9898" title="\u5207\u6362\u4E3B\u9898">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
           </button>
         </header>
-        <div class="admin-content${fullscreen ? ' is-fullscreen' : ''}" id="admin-view">
-          ${bodyHtml}
+        <div class="admin-content${r?" is-fullscreen":""}" id="admin-view">
+          ${e}
         </div>
       </main>
     </div>
-  `;
-
-  const toggleBtn = document.getElementById('btn-admin-menu-toggle');
-  const closeBtn = document.getElementById('btn-admin-menu-close');
-  const backdropEl = document.getElementById('admin-drawer-backdrop');
-  const sidebarEl = document.getElementById('admin-sidebar');
-
-  const setDrawerOpen = (open) => {
-    document.body.classList.toggle('admin-drawer-open', open);
-    toggleBtn?.setAttribute('aria-expanded', open ? 'true' : 'false');
-    backdropEl?.setAttribute('aria-hidden', open ? 'false' : 'true');
-  };
-
-  toggleBtn?.addEventListener('click', () => {
-    setDrawerOpen(!document.body.classList.contains('admin-drawer-open'));
-  });
-  closeBtn?.addEventListener('click', () => setDrawerOpen(false));
-  backdropEl?.addEventListener('click', () => setDrawerOpen(false));
-  sidebarEl?.querySelectorAll('.sidebar-link').forEach((link) => {
-    link.addEventListener('click', () => setDrawerOpen(false));
-  });
-
-  const onShellKey = (e) => {
-    if (e.key === 'Escape' && document.body.classList.contains('admin-drawer-open')) {
-      setDrawerOpen(false);
-    }
-  };
-  const mq = window.matchMedia('(min-width: 901px)');
-  const onMqChange = (e) => {
-    if (e.matches) setDrawerOpen(false);
-  };
-  window.addEventListener('keydown', onShellKey);
-  if (typeof mq.addEventListener === 'function') {
-    mq.addEventListener('change', onMqChange);
-  } else if (typeof mq.addListener === 'function') {
-    mq.addListener(onMqChange);
-  }
-
-  state.shellCleanup = () => {
-    window.removeEventListener('keydown', onShellKey);
-    if (typeof mq.removeEventListener === 'function') {
-      mq.removeEventListener('change', onMqChange);
-    } else if (typeof mq.removeListener === 'function') {
-      mq.removeListener(onMqChange);
-    }
-    document.body.classList.remove('admin-drawer-open');
-  };
-
-  document.getElementById('btn-admin-theme')?.addEventListener('click', toggleTheme);
-  document.getElementById('btn-admin-theme-mobile')?.addEventListener('click', toggleTheme);
-  document.getElementById('btn-logout')?.addEventListener('click', async () => {
-    if (state.dirty && !window.confirm('当前有未保存的更改，确定要离开吗？')) {
-      return;
-    }
-    setDrawerOpen(false);
-    try {
-      await apiFetch('/api/auth/logout', { method: 'POST' });
-    } catch {}
-    state.user = null;
-    renderLogin();
-  });
-
-  return document.getElementById('admin-view');
-}
-
-// ---------------------------------------------------------------------------
-// Login View
-// ---------------------------------------------------------------------------
-
-function renderLogin(errorMsg = '', initialUsername = '') {
-  cleanupActiveView();
-  if (state.shellCleanup) {
-    state.shellCleanup();
-    state.shellCleanup = null;
-  }
-  document.body.classList.remove('admin-drawer-open');
-  appEl.innerHTML = `
-    <div class="login-shell">
-      <div class="login-card">
-        <div class="login-brand">
-          <span class="site-brand-mark" aria-hidden="true">T</span>
-          <h1 class="login-title">TyPress 管理后台</h1>
-        </div>
-        <p class="login-subtitle">使用管理员账号登录以管理 Typst 文章与模板。</p>
-        <form class="login-form" id="login-form">
-          ${errorMsg ? `<div class="login-error">${esc(errorMsg)}</div>` : ''}
-          <div class="field">
-            <label for="login-username">用户名</label>
-            <input class="input" id="login-username" name="username" type="text" autocomplete="username" placeholder="admin" value="${esc(initialUsername)}" required>
-          </div>
-          <div class="field">
-            <label for="login-password">密码</label>
-            <input class="input" id="login-password" name="password" type="password" autocomplete="current-password" required>
-          </div>
-          <button class="btn btn-primary" type="submit" id="login-submit">登录</button>
-          <a class="btn btn-ghost btn-sm" href="/">← 返回博客首页</a>
-        </form>
-      </div>
-    </div>
-  `;
-
-  const usernameInput = document.getElementById('login-username');
-  const passwordInput = document.getElementById('login-password');
-  if (usernameInput && !usernameInput.value.trim()) {
-    usernameInput.focus();
-  } else if (passwordInput) {
-    passwordInput.focus();
-  }
-
-  const form = document.getElementById('login-form');
-  const submitBtn = document.getElementById('login-submit');
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    submitBtn.disabled = true;
-    submitBtn.textContent = '登录中…';
-    const username = usernameInput.value.trim();
-    const password = passwordInput.value;
-    try {
-      const data = await apiFetch('/api/auth/login', {
-        method: 'POST',
-        json: { username, password },
-      });
-      state.user = { username: data?.username || username };
-      toast('登录成功', 'success');
-      if (!window.location.hash || window.location.hash === '#/login') {
-        navigate('#/posts');
-      } else {
-        state.lastHash = window.location.hash || '#/posts';
-        handleRoute();
-      }
-    } catch (err) {
-      renderLogin(err.message || '用户名或密码错误', username);
-    }
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Posts List View
-// ---------------------------------------------------------------------------
-
-async function renderPostsView() {
-  cleanupActiveView();
-  const q = state.postsQuery;
-  const view = renderShell('posts', `
+  `;let l=document.getElementById("btn-admin-menu-toggle"),u=document.getElementById("btn-admin-menu-close"),p=document.getElementById("admin-drawer-backdrop"),L=document.getElementById("admin-sidebar"),d=m=>{document.body.classList.toggle("admin-drawer-open",m),l?.setAttribute("aria-expanded",m?"true":"false"),p?.setAttribute("aria-hidden",m?"false":"true")};l?.addEventListener("click",()=>{d(!document.body.classList.contains("admin-drawer-open"))}),u?.addEventListener("click",()=>d(!1)),p?.addEventListener("click",()=>d(!1)),L?.querySelectorAll(".sidebar-link").forEach(m=>{m.addEventListener("click",()=>d(!1))});let h=m=>{m.key==="Escape"&&document.body.classList.contains("admin-drawer-open")&&d(!1)},x=window.matchMedia("(min-width: 901px)"),k=m=>{m.matches&&d(!1)};return window.addEventListener("keydown",h),typeof x.addEventListener=="function"?x.addEventListener("change",k):typeof x.addListener=="function"&&x.addListener(k),a.shellCleanup=()=>{window.removeEventListener("keydown",h),typeof x.removeEventListener=="function"?x.removeEventListener("change",k):typeof x.removeListener=="function"&&x.removeListener(k),document.body.classList.remove("admin-drawer-open")},document.getElementById("btn-admin-theme")?.addEventListener("click",Je),document.getElementById("btn-admin-theme-mobile")?.addEventListener("click",Je),document.getElementById("btn-logout")?.addEventListener("click",async()=>{if(!(a.dirty&&!window.confirm("\u5F53\u524D\u6709\u672A\u4FDD\u5B58\u7684\u66F4\u6539\uFF0C\u786E\u5B9A\u8981\u79BB\u5F00\u5417\uFF1F"))){d(!1);try{await A("/api/auth/logout",{method:"POST"})}catch{}a.user=null,a.csrfToken=null,ae.onLogin?.()}}),document.getElementById("admin-view")}async function lt(){ne();let t=a.postsQuery,e=le("posts",`
     <div class="view-header">
       <div>
-        <h1 class="view-title">文章管理</h1>
-        <p class="view-subtitle">创建、编辑、筛选与发布你的 Typst 博客文章与独立页面。</p>
+        <h1 class="view-title">\u6587\u7AE0\u7BA1\u7406</h1>
+        <p class="view-subtitle">\u521B\u5EFA\u3001\u7F16\u8F91\u3001\u7B5B\u9009\u4E0E\u53D1\u5E03\u4F60\u7684 Typst \u535A\u5BA2\u6587\u7AE0\u4E0E\u72EC\u7ACB\u9875\u9762\u3002</p>
       </div>
       <div class="view-header-actions">
-        <button type="button" class="btn" id="btn-open-import">导入备份</button>
-        <a class="btn" href="/api/admin/export" download>导出备份</a>
-        <a class="btn btn-primary" href="#/posts/new">+ 新建文章</a>
+        <button type="button" class="btn" id="btn-open-import">\u5BFC\u5165\u5907\u4EFD</button>
+        <a class="btn" href="/api/admin/export" download>\u5BFC\u51FA\u5907\u4EFD</a>
+        <a class="btn btn-primary" href="#/posts/new">+ \u65B0\u5EFA\u6587\u7AE0</a>
       </div>
     </div>
     <div class="panel">
       <div class="filter-bar">
-        <select class="select" id="filter-kind" aria-label="按类型筛选">
-          <option value=""${q.kind === '' ? ' selected' : ''}>全部类型</option>
-          <option value="post"${q.kind === 'post' ? ' selected' : ''}>文章</option>
-          <option value="page"${q.kind === 'page' ? ' selected' : ''}>独立页面</option>
+        <select class="select" id="filter-kind" aria-label="\u6309\u7C7B\u578B\u7B5B\u9009">
+          <option value=""${t.kind===""?" selected":""}>\u5168\u90E8\u7C7B\u578B</option>
+          <option value="post"${t.kind==="post"?" selected":""}>\u6587\u7AE0</option>
+          <option value="page"${t.kind==="page"?" selected":""}>\u72EC\u7ACB\u9875\u9762</option>
         </select>
-        <select class="select" id="filter-status" aria-label="按状态筛选">
-          <option value=""${q.status === '' ? ' selected' : ''}>全部状态</option>
-          <option value="published"${q.status === 'published' ? ' selected' : ''}>已发布</option>
-          <option value="draft"${q.status === 'draft' ? ' selected' : ''}>草稿</option>
+        <select class="select" id="filter-status" aria-label="\u6309\u72B6\u6001\u7B5B\u9009">
+          <option value=""${t.status===""?" selected":""}>\u5168\u90E8\u72B6\u6001</option>
+          <option value="published"${t.status==="published"?" selected":""}>\u5DF2\u53D1\u5E03</option>
+          <option value="draft"${t.status==="draft"?" selected":""}>\u8349\u7A3F</option>
         </select>
-        <input class="input" id="filter-tag" type="text" placeholder="标签 slug 筛选…" value="${esc(q.tag)}" style="max-width: 170px;">
-        <input class="input input-search" id="filter-q" type="search" placeholder="搜索标题 / 摘要 / slug…" value="${esc(q.q)}">
-        <button class="btn" type="button" id="filter-apply">筛选</button>
+        <input class="input" id="filter-tag" type="text" placeholder="\u6807\u7B7E slug \u7B5B\u9009\u2026" value="${i(t.tag)}" style="max-width: 170px;">
+        <input class="input input-search" id="filter-q" type="search" placeholder="\u641C\u7D22\u6807\u9898 / \u6458\u8981 / slug\u2026" value="${i(t.q)}">
+        <button class="btn" type="button" id="filter-apply">\u7B5B\u9009</button>
       </div>
       <div class="data-table-wrap">
         <table class="data-table">
           <thead>
             <tr>
-              <th>标题 / Slug</th>
-              <th>状态</th>
-              <th>标签</th>
-              <th>更新时间</th>
-              <th style="text-align:right;">操作</th>
+              <th>\u6807\u9898 / Slug</th>
+              <th>\u72B6\u6001</th>
+              <th>\u6807\u7B7E</th>
+              <th>\u66F4\u65B0\u65F6\u95F4</th>
+              <th style="text-align:right;">\u64CD\u4F5C</th>
             </tr>
           </thead>
           <tbody id="posts-tbody">
-            <tr><td colspan="5" class="empty-row">加载中…</td></tr>
+            <tr><td colspan="5" class="empty-row">\u52A0\u8F7D\u4E2D\u2026</td></tr>
           </tbody>
         </table>
       </div>
       <div class="posts-cards" id="posts-cards">
-        <div class="empty-row">加载中…</div>
+        <div class="empty-row">\u52A0\u8F7D\u4E2D\u2026</div>
       </div>
       <div class="table-footer" id="posts-pagination"></div>
     </div>
 
-    <dialog id="import-backup-dialog" class="admin-modal" aria-label="导入 JSON 备份">
+    <dialog id="import-backup-dialog" class="admin-modal" aria-label="\u5BFC\u5165 JSON \u5907\u4EFD">
       <div class="admin-modal-box">
         <div class="admin-modal-header">
-          <h2 class="admin-modal-title">导入 JSON 备份</h2>
-          <button type="button" class="btn btn-sm btn-ghost" id="btn-close-import">关闭</button>
+          <h2 class="admin-modal-title">\u5BFC\u5165 JSON \u5907\u4EFD</h2>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-close-import">\u5173\u95ED</button>
         </div>
         <div class="admin-modal-body">
-          <p class="field-hint" style="margin:0 0 12px;">选择通过「导出备份」生成的 JSON 文件（<code>format_version: 1</code>）。默认仅恢复文章并跳过已存在的 slug，图床密钥会自动保留。</p>
+          <p class="field-hint" style="margin:0 0 12px;">\u9009\u62E9\u901A\u8FC7\u300C\u5BFC\u51FA\u5907\u4EFD\u300D\u751F\u6210\u7684 JSON \u6587\u4EF6\uFF08<code>format_version: 1</code>\uFF09\u3002\u9ED8\u8BA4\u4EC5\u6062\u590D\u6587\u7AE0\u5E76\u8DF3\u8FC7\u5DF2\u5B58\u5728\u7684 slug\uFF0C\u56FE\u5E8A\u5BC6\u94A5\u4F1A\u81EA\u52A8\u4FDD\u7559\u3002</p>
           <div class="field">
-            <label for="import-file-input">备份文件 (.json)</label>
+            <label for="import-file-input">\u5907\u4EFD\u6587\u4EF6 (.json)</label>
             <input class="input" id="import-file-input" type="file" accept=".json,application/json">
           </div>
           <div id="import-summary-slot"></div>
           <div class="import-options-grid">
             <div class="field">
-              <label for="import-mode">冲突处理策略</label>
+              <label for="import-mode">\u51B2\u7A81\u5904\u7406\u7B56\u7565</label>
               <select class="select" id="import-mode">
-                <option value="skip_existing" selected>跳过已存在 slug（安全）</option>
-                <option value="overwrite">覆盖已存在 slug（自动保存旧版本快照）</option>
+                <option value="skip_existing" selected>\u8DF3\u8FC7\u5DF2\u5B58\u5728 slug\uFF08\u5B89\u5168\uFF09</option>
+                <option value="overwrite">\u8986\u76D6\u5DF2\u5B58\u5728 slug\uFF08\u81EA\u52A8\u4FDD\u5B58\u65E7\u7248\u672C\u5FEB\u7167\uFF09</option>
               </select>
             </div>
             <label class="checkbox-label">
               <input type="checkbox" id="import-templates">
-              同时导入并校验全局模板（会生成新的递增版本）
+              \u540C\u65F6\u5BFC\u5165\u5E76\u6821\u9A8C\u5168\u5C40\u6A21\u677F\uFF08\u4F1A\u751F\u6210\u65B0\u7684\u9012\u589E\u7248\u672C\uFF09
             </label>
             <label class="checkbox-label">
               <input type="checkbox" id="import-settings">
-              同时导入站点设置（保留现有图床密钥）
+              \u540C\u65F6\u5BFC\u5165\u7AD9\u70B9\u8BBE\u7F6E\uFF08\u4FDD\u7559\u73B0\u6709\u56FE\u5E8A\u5BC6\u94A5\uFF09
             </label>
           </div>
         </div>
         <div class="admin-modal-footer">
           <span class="field-hint" id="import-error-slot" style="color:var(--admin-danger);"></span>
           <div style="display:flex;gap:8px;">
-            <button type="button" class="btn btn-sm" id="btn-cancel-import">取消</button>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-submit-import" disabled>开始导入</button>
+            <button type="button" class="btn btn-sm" id="btn-cancel-import">\u53D6\u6D88</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-submit-import" disabled>\u5F00\u59CB\u5BFC\u5165</button>
           </div>
         </div>
       </div>
     </dialog>
-  `);
-
-  const tbody = view.querySelector('#posts-tbody');
-  const cardsEl = view.querySelector('#posts-cards');
-  const pagEl = view.querySelector('#posts-pagination');
-
-  async function loadPosts() {
-    tbody.innerHTML = '<tr><td colspan="5" class="empty-row">加载中…</td></tr>';
-    if (cardsEl) cardsEl.innerHTML = '<div class="empty-row">加载中…</div>';
-    const params = new URLSearchParams();
-    if (q.kind) params.set('kind', q.kind);
-    if (q.status) params.set('status', q.status);
-    if (q.tag) params.set('tag', q.tag);
-    if (q.q) params.set('q', q.q);
-    params.set('page', String(q.page));
-    params.set('per_page', String(q.per_page));
-    try {
-      const data = await apiFetch(`/api/admin/posts?${params.toString()}`);
-      const items = data.items || data.posts || (Array.isArray(data) ? data : []);
-      const total = data.total ?? items.length;
-      const page = data.page ?? q.page;
-      const perPage = data.per_page ?? q.per_page;
-      const totalPages = data.total_pages ?? Math.max(1, Math.ceil(total / perPage));
-
-      if (!items.length) {
-        tbody.innerHTML = '<tr><td colspan="5" class="empty-row">没有符合条件的文章。</td></tr>';
-        if (cardsEl) cardsEl.innerHTML = '<div class="empty-row">没有符合条件的文章。</div>';
-      } else {
-        const mapped = items.map((p) => {
-          const tags = Array.isArray(p.tags)
-            ? p.tags.map((t) => (typeof t === 'string' ? t : t.name)).join(', ')
-            : '';
-          const isPage = p.kind === 'page';
-          const isPinned = Boolean(p.pinned);
-          const scheduled = isScheduledPost(p);
-          const statusClass = scheduled
-            ? 'status-scheduled'
-            : (p.status === 'published' ? 'status-published' : 'status-draft');
-          const statusLabel = scheduled
-            ? '定时发布'
-            : (p.status === 'published' ? '已发布' : '草稿');
-          const publicUrl = getPublicUrl(p.slug, p.kind);
-          const slugPath = isPage ? `/${p.slug}` : `/posts/${p.slug}`;
-          const updatedAtText = formatDate(p.updated_at || p.published_at || p.created_at);
-          return { p, tags, isPage, isPinned, scheduled, statusClass, statusLabel, publicUrl, slugPath, updatedAtText };
-        });
-
-        tbody.innerHTML = mapped.map(({ p, tags, isPage, isPinned, scheduled, statusClass, statusLabel, publicUrl, slugPath, updatedAtText }) => `
+  `),r=e.querySelector("#posts-tbody"),s=e.querySelector("#posts-cards"),b=e.querySelector("#posts-pagination");async function l(){r.innerHTML='<tr><td colspan="5" class="empty-row">\u52A0\u8F7D\u4E2D\u2026</td></tr>',s&&(s.innerHTML='<div class="empty-row">\u52A0\u8F7D\u4E2D\u2026</div>');let f=new URLSearchParams;t.kind&&f.set("kind",t.kind),t.status&&f.set("status",t.status),t.tag&&f.set("tag",t.tag),t.q&&f.set("q",t.q),f.set("page",String(t.page)),f.set("per_page",String(t.per_page));try{let S=await A(`/api/admin/posts?${f.toString()}`),q=S.items||S.posts||(Array.isArray(S)?S:[]),B=S.total??q.length,K=S.page??t.page,H=S.per_page??t.per_page,j=S.total_pages??Math.max(1,Math.ceil(B/H));if(!q.length)r.innerHTML='<tr><td colspan="5" class="empty-row">\u6CA1\u6709\u7B26\u5408\u6761\u4EF6\u7684\u6587\u7AE0\u3002</td></tr>',s&&(s.innerHTML='<div class="empty-row">\u6CA1\u6709\u7B26\u5408\u6761\u4EF6\u7684\u6587\u7AE0\u3002</div>');else{let Y=q.map($=>{let N=Array.isArray($.tags)?$.tags.map(ue=>typeof ue=="string"?ue:ue.name).join(", "):"",z=$.kind==="page",G=!!$.pinned,P=rt($),D=P?"status-scheduled":$.status==="published"?"status-published":"status-draft",O=P?"\u5B9A\u65F6\u53D1\u5E03":$.status==="published"?"\u5DF2\u53D1\u5E03":"\u8349\u7A3F",Z=Se($.slug,$.kind),oe=z?`/${$.slug}`:`/posts/${$.slug}`,ee=J($.updated_at||$.published_at||$.created_at);return{p:$,tags:N,isPage:z,isPinned:G,scheduled:P,statusClass:D,statusLabel:O,publicUrl:Z,slugPath:oe,updatedAtText:ee}});r.innerHTML=Y.map(({p:$,tags:N,isPage:z,isPinned:G,scheduled:P,statusClass:D,statusLabel:O,publicUrl:Z,slugPath:oe,updatedAtText:ee})=>`
             <tr>
               <td>
                 <div class="post-row-title-line">
-                  <span class="post-row-title" data-edit="${esc(p.id)}">${esc(p.title)}</span>
-                  ${isPage ? '<span class="mini-badge mini-badge-page">页面</span>' : ''}
-                  ${isPinned ? '<span class="mini-badge mini-badge-pin">置顶</span>' : ''}
+                  <span class="post-row-title" data-edit="${i($.id)}">${i($.title)}</span>
+                  ${z?'<span class="mini-badge mini-badge-page">\u9875\u9762</span>':""}
+                  ${G?'<span class="mini-badge mini-badge-pin">\u7F6E\u9876</span>':""}
                 </div>
-                <div class="post-row-slug">${esc(slugPath)}</div>
+                <div class="post-row-slug">${i(oe)}</div>
               </td>
               <td>
-                <span class="status-badge ${statusClass}">${statusLabel}</span>
-                ${scheduled ? `<div class="status-subtext">${esc(formatDate(p.published_at))}</div>` : ''}
+                <span class="status-badge ${D}">${O}</span>
+                ${P?`<div class="status-subtext">${i(J($.published_at))}</div>`:""}
               </td>
-              <td>${tags ? esc(tags) : '<span style="color:var(--admin-text-muted)">—</span>'}</td>
-              <td style="font-variant-numeric:tabular-nums;">${esc(updatedAtText)}</td>
+              <td>${N?i(N):'<span style="color:var(--admin-text-muted)">\u2014</span>'}</td>
+              <td style="font-variant-numeric:tabular-nums;">${i(ee)}</td>
               <td>
                 <div class="row-actions">
-                  <button class="btn btn-sm" type="button" data-edit="${esc(p.id)}">编辑</button>
-                  ${p.status === 'published' && !scheduled
-                    ? `<a class="btn btn-sm btn-ghost" href="${publicUrl}" target="_blank" rel="noopener">预览</a>`
-                    : ''}
-                  <button class="btn btn-sm btn-danger" type="button" data-delete="${esc(p.id)}" data-title="${esc(p.title)}">删除</button>
+                  <button class="btn btn-sm" type="button" data-edit="${i($.id)}">\u7F16\u8F91</button>
+                  ${$.status==="published"&&!P?`<a class="btn btn-sm btn-ghost" href="${Z}" target="_blank" rel="noopener">\u9884\u89C8</a>`:""}
+                  <button class="btn btn-sm btn-danger" type="button" data-delete="${i($.id)}" data-title="${i($.title)}">\u5220\u9664</button>
                 </div>
               </td>
             </tr>
-          `).join('');
-
-        if (cardsEl) {
-          cardsEl.innerHTML = mapped.map(({ p, tags, isPage, isPinned, scheduled, statusClass, statusLabel, publicUrl, slugPath, updatedAtText }) => `
+          `).join(""),s&&(s.innerHTML=Y.map(({p:$,tags:N,isPage:z,isPinned:G,scheduled:P,statusClass:D,statusLabel:O,publicUrl:Z,slugPath:oe,updatedAtText:ee})=>`
             <article class="post-mobile-card">
               <div class="post-mobile-card-head">
-                <button type="button" class="post-mobile-card-title" data-edit="${esc(p.id)}">${esc(p.title)}</button>
-                <span class="status-badge ${statusClass}">${statusLabel}</span>
+                <button type="button" class="post-mobile-card-title" data-edit="${i($.id)}">${i($.title)}</button>
+                <span class="status-badge ${D}">${O}</span>
               </div>
-              <div class="post-mobile-card-slug">${esc(slugPath)}</div>
-              ${isPage || isPinned ? `
+              <div class="post-mobile-card-slug">${i(oe)}</div>
+              ${z||G?`
                 <div class="post-mobile-card-badges">
-                  ${isPage ? '<span class="mini-badge mini-badge-page">页面</span>' : ''}
-                  ${isPinned ? '<span class="mini-badge mini-badge-pin">置顶</span>' : ''}
+                  ${z?'<span class="mini-badge mini-badge-page">\u9875\u9762</span>':""}
+                  ${G?'<span class="mini-badge mini-badge-pin">\u7F6E\u9876</span>':""}
                 </div>
-              ` : ''}
+              `:""}
               <div class="post-mobile-card-meta">
-                <span>${esc(scheduled ? `定时：${formatDate(p.published_at)}` : updatedAtText)}</span>
-                ${tags ? `<span>标签：${esc(tags)}</span>` : ''}
+                <span>${i(P?`\u5B9A\u65F6\uFF1A${J($.published_at)}`:ee)}</span>
+                ${N?`<span>\u6807\u7B7E\uFF1A${i(N)}</span>`:""}
               </div>
               <div class="post-mobile-card-actions">
-                <button class="btn btn-sm" type="button" data-edit="${esc(p.id)}">编辑</button>
-                ${p.status === 'published' && !scheduled
-                  ? `<a class="btn btn-sm btn-ghost" href="${publicUrl}" target="_blank" rel="noopener">预览</a>`
-                  : ''}
-                <button class="btn btn-sm btn-danger" type="button" data-delete="${esc(p.id)}" data-title="${esc(p.title)}">删除</button>
+                <button class="btn btn-sm" type="button" data-edit="${i($.id)}">\u7F16\u8F91</button>
+                ${$.status==="published"&&!P?`<a class="btn btn-sm btn-ghost" href="${Z}" target="_blank" rel="noopener">\u9884\u89C8</a>`:""}
+                <button class="btn btn-sm btn-danger" type="button" data-delete="${i($.id)}" data-title="${i($.title)}">\u5220\u9664</button>
               </div>
             </article>
-          `).join('');
-        }
-
-        [tbody, cardsEl].filter(Boolean).forEach((container) => {
-          container.querySelectorAll('[data-edit]').forEach((el) => {
-            el.addEventListener('click', () => navigate(`#/posts/${el.getAttribute('data-edit')}`));
-          });
-          container.querySelectorAll('[data-delete]').forEach((el) => {
-            el.addEventListener('click', async () => {
-              const id = el.getAttribute('data-delete');
-              const title = el.getAttribute('data-title');
-              if (!window.confirm(`确定要删除《${title}》吗？此操作不可恢复。`)) return;
-              try {
-                await apiFetch(`/api/admin/posts/${encodeURIComponent(id)}`, { method: 'DELETE' });
-                toast('内容已删除', 'success');
-                loadPosts();
-              } catch (err) {
-                toast(`删除失败：${err.message}`, 'error');
-              }
-            });
-          });
-        });
-      }
-
-      pagEl.innerHTML = `
-        <span>共 ${esc(total)} 篇 · 第 ${esc(page)} / ${esc(totalPages)} 页</span>
+          `).join("")),[r,s].filter(Boolean).forEach($=>{$.querySelectorAll("[data-edit]").forEach(N=>{N.addEventListener("click",()=>ke(`#/posts/${N.getAttribute("data-edit")}`))}),$.querySelectorAll("[data-delete]").forEach(N=>{N.addEventListener("click",async()=>{let z=N.getAttribute("data-delete"),G=N.getAttribute("data-title");if(window.confirm(`\u786E\u5B9A\u8981\u5220\u9664\u300A${G}\u300B\u5417\uFF1F\u6B64\u64CD\u4F5C\u4E0D\u53EF\u6062\u590D\u3002`))try{await A(`/api/admin/posts/${encodeURIComponent(z)}`,{method:"DELETE"}),E("\u5185\u5BB9\u5DF2\u5220\u9664","success"),l()}catch(P){E(`\u5220\u9664\u5931\u8D25\uFF1A${P.message}`,"error")}})})})}b.innerHTML=`
+        <span>\u5171 ${i(B)} \u7BC7 \xB7 \u7B2C ${i(K)} / ${i(j)} \u9875</span>
         <div style="display:flex;gap:8px;">
-          <button class="btn btn-sm" type="button" id="pg-prev"${page <= 1 ? ' disabled' : ''}>← 上一页</button>
-          <button class="btn btn-sm" type="button" id="pg-next"${page >= totalPages ? ' disabled' : ''}>下一页 →</button>
+          <button class="btn btn-sm" type="button" id="pg-prev"${K<=1?" disabled":""}>\u2190 \u4E0A\u4E00\u9875</button>
+          <button class="btn btn-sm" type="button" id="pg-next"${K>=j?" disabled":""}>\u4E0B\u4E00\u9875 \u2192</button>
         </div>
-      `;
-      pagEl.querySelector('#pg-prev')?.addEventListener('click', () => { q.page = Math.max(1, page - 1); loadPosts(); });
-      pagEl.querySelector('#pg-next')?.addEventListener('click', () => { q.page = Math.min(totalPages, page + 1); loadPosts(); });
-    } catch (err) {
-      if (err.message !== 'Unauthorized') {
-        tbody.innerHTML = `<tr><td colspan="5" class="empty-row" style="color:var(--admin-danger);">加载失败：${esc(err.message)}</td></tr>`;
-        if (cardsEl) cardsEl.innerHTML = `<div class="empty-row" style="color:var(--admin-danger);">加载失败：${esc(err.message)}</div>`;
-      }
-    }
-  }
-
-  const applyFilter = () => {
-    q.kind = view.querySelector('#filter-kind').value;
-    q.status = view.querySelector('#filter-status').value;
-    q.tag = view.querySelector('#filter-tag').value.trim();
-    q.q = view.querySelector('#filter-q').value.trim();
-    q.page = 1;
-    loadPosts();
-  };
-
-  view.querySelector('#filter-kind').addEventListener('change', applyFilter);
-  view.querySelector('#filter-status').addEventListener('change', applyFilter);
-  view.querySelector('#filter-apply').addEventListener('click', applyFilter);
-  view.querySelector('#filter-q').addEventListener('keydown', (e) => { if (e.key === 'Enter') applyFilter(); });
-  view.querySelector('#filter-tag').addEventListener('keydown', (e) => { if (e.key === 'Enter') applyFilter(); });
-
-  const importDialog = view.querySelector('#import-backup-dialog');
-  const importFileInput = view.querySelector('#import-file-input');
-  const importSummarySlot = view.querySelector('#import-summary-slot');
-  const importErrorSlot = view.querySelector('#import-error-slot');
-  const importModeEl = view.querySelector('#import-mode');
-  const importTemplatesEl = view.querySelector('#import-templates');
-  const importSettingsEl = view.querySelector('#import-settings');
-  const submitImportBtn = view.querySelector('#btn-submit-import');
-  let parsedBackup = null;
-
-  const resetImportModal = () => {
-    parsedBackup = null;
-    if (importFileInput) importFileInput.value = '';
-    if (importSummarySlot) importSummarySlot.innerHTML = '';
-    if (importErrorSlot) importErrorSlot.textContent = '';
-    if (importModeEl) importModeEl.value = 'skip_existing';
-    if (importTemplatesEl) importTemplatesEl.checked = false;
-    if (importSettingsEl) importSettingsEl.checked = false;
-    if (submitImportBtn) {
-      submitImportBtn.disabled = true;
-      submitImportBtn.textContent = '开始导入';
-    }
-  };
-
-  view.querySelector('#btn-open-import')?.addEventListener('click', () => {
-    resetImportModal();
-    if (importDialog && typeof importDialog.showModal === 'function' && !importDialog.open) {
-      importDialog.showModal();
-    }
-  });
-  view.querySelector('#btn-close-import')?.addEventListener('click', () => importDialog?.close());
-  view.querySelector('#btn-cancel-import')?.addEventListener('click', () => importDialog?.close());
-  importDialog?.addEventListener('click', (e) => {
-    if (e.target === importDialog) importDialog.close();
-  });
-
-  importFileInput?.addEventListener('change', async () => {
-    parsedBackup = null;
-    if (importSummarySlot) importSummarySlot.innerHTML = '';
-    if (importErrorSlot) importErrorSlot.textContent = '';
-    if (submitImportBtn) submitImportBtn.disabled = true;
-
-    const file = importFileInput.files && importFileInput.files[0];
-    if (!file) return;
-    try {
-      const text = await file.text();
-      const obj = JSON.parse(text);
-      if (!obj || typeof obj !== 'object' || obj.format_version !== 1) {
-        throw new Error('仅支持 format_version: 1 的 TyPress 备份文件');
-      }
-      const postCount = Array.isArray(obj.posts) ? obj.posts.length : 0;
-      const tplCount = Array.isArray(obj.templates) ? obj.templates.length : 0;
-      parsedBackup = obj;
-      if (importSummarySlot) {
-        importSummarySlot.innerHTML = `
+      `,b.querySelector("#pg-prev")?.addEventListener("click",()=>{t.page=Math.max(1,K-1),l()}),b.querySelector("#pg-next")?.addEventListener("click",()=>{t.page=Math.min(j,K+1),l()})}catch(S){S.message!=="Unauthorized"&&(r.innerHTML=`<tr><td colspan="5" class="empty-row" style="color:var(--admin-danger);">\u52A0\u8F7D\u5931\u8D25\uFF1A${i(S.message)}</td></tr>`,s&&(s.innerHTML=`<div class="empty-row" style="color:var(--admin-danger);">\u52A0\u8F7D\u5931\u8D25\uFF1A${i(S.message)}</div>`))}}let u=()=>{t.kind=e.querySelector("#filter-kind").value,t.status=e.querySelector("#filter-status").value,t.tag=e.querySelector("#filter-tag").value.trim(),t.q=e.querySelector("#filter-q").value.trim(),t.page=1,l()};e.querySelector("#filter-kind").addEventListener("change",u),e.querySelector("#filter-status").addEventListener("change",u),e.querySelector("#filter-apply").addEventListener("click",u),e.querySelector("#filter-q").addEventListener("keydown",f=>{f.key==="Enter"&&u()}),e.querySelector("#filter-tag").addEventListener("keydown",f=>{f.key==="Enter"&&u()});let p=e.querySelector("#import-backup-dialog"),L=e.querySelector("#import-file-input"),d=e.querySelector("#import-summary-slot"),h=e.querySelector("#import-error-slot"),x=e.querySelector("#import-mode"),k=e.querySelector("#import-templates"),m=e.querySelector("#import-settings"),M=e.querySelector("#btn-submit-import"),g=null,_=()=>{g=null,L&&(L.value=""),d&&(d.innerHTML=""),h&&(h.textContent=""),x&&(x.value="skip_existing"),k&&(k.checked=!1),m&&(m.checked=!1),M&&(M.disabled=!0,M.textContent="\u5F00\u59CB\u5BFC\u5165")};e.querySelector("#btn-open-import")?.addEventListener("click",()=>{_(),p&&typeof p.showModal=="function"&&!p.open&&p.showModal()}),e.querySelector("#btn-close-import")?.addEventListener("click",()=>p?.close()),e.querySelector("#btn-cancel-import")?.addEventListener("click",()=>p?.close()),p?.addEventListener("click",f=>{f.target===p&&p.close()}),L?.addEventListener("change",async()=>{g=null,d&&(d.innerHTML=""),h&&(h.textContent=""),M&&(M.disabled=!0);let f=L.files&&L.files[0];if(f)try{let S=await f.text(),q=JSON.parse(S);if(!q||typeof q!="object"||q.format_version!==1)throw new Error("\u4EC5\u652F\u6301 format_version: 1 \u7684 TyPress \u5907\u4EFD\u6587\u4EF6");let B=Array.isArray(q.posts)?q.posts.length:0,K=Array.isArray(q.templates)?q.templates.length:0;g=q,d&&(d.innerHTML=`
           <div class="import-summary-card">
-            <div><strong>导出时间：</strong>${esc(obj.exported_at ? formatDate(obj.exported_at) : '未知')}</div>
-            <div><strong>包含文章/页面：</strong>${esc(postCount)} 篇</div>
-            <div><strong>包含模板版本：</strong>${esc(tplCount)} 个</div>
-            <div><strong>包含站点设置：</strong>${obj.settings ? '是' : '否'}</div>
+            <div><strong>\u5BFC\u51FA\u65F6\u95F4\uFF1A</strong>${i(q.exported_at?J(q.exported_at):"\u672A\u77E5")}</div>
+            <div><strong>\u5305\u542B\u6587\u7AE0/\u9875\u9762\uFF1A</strong>${i(B)} \u7BC7</div>
+            <div><strong>\u5305\u542B\u6A21\u677F\u7248\u672C\uFF1A</strong>${i(K)} \u4E2A</div>
+            <div><strong>\u5305\u542B\u7AD9\u70B9\u8BBE\u7F6E\uFF1A</strong>${q.settings?"\u662F":"\u5426"}</div>
           </div>
-        `;
-      }
-      if (submitImportBtn) submitImportBtn.disabled = false;
-    } catch (err) {
-      if (importErrorSlot) importErrorSlot.textContent = `文件解析失败：${err.message}`;
-    }
-  });
+        `),M&&(M.disabled=!1)}catch(S){h&&(h.textContent=`\u6587\u4EF6\u89E3\u6790\u5931\u8D25\uFF1A${S.message}`)}}),M?.addEventListener("click",async()=>{if(g){M.disabled=!0,M.textContent="\u5BFC\u5165\u4E2D\u2026",h&&(h.textContent="");try{let f=await A("/api/admin/import",{method:"POST",json:{mode:x?.value||"skip_existing",import_templates:!!k?.checked,import_settings:!!m?.checked,backup:g}}),S=Array.isArray(f?.warnings)?f.warnings:[],q=`\u5BFC\u5165\u5B8C\u6210\uFF1A\u65B0\u589E ${f?.created_posts??0}\uFF0C\u8986\u76D6 ${f?.updated_posts??0}\uFF0C\u8DF3\u8FC7 ${f?.skipped_posts??0}${S.length?`\uFF08${S.length} \u6761\u63D0\u793A\uFF09`:""}`;E(q,S.length?"warning":"success",S.length?6e3:3500),p?.open&&p.close(),await l()}catch(f){h&&(h.textContent=`\u5BFC\u5165\u5931\u8D25\uFF1A${f.message}`),E(`\u5BFC\u5165\u5931\u8D25\uFF1A${f.message}`,"error"),M.disabled=!1,M.textContent="\u5F00\u59CB\u5BFC\u5165"}}}),await l()}var qe=null,Ke=!1;async function bt(){if(Ke)return null;if(qe)return qe;qe=(async()=>{let t=new URL(import.meta.url).searchParams.get("v"),e="/static/admin/vendor/cm6-typst.js",r=await(t?import(`${e}?v=${encodeURIComponent(t)}`):import(e));return{cmState:r.cmState,cmView:r.cmView,cmCommands:r.cmCommands,bracketMatching:r.bracketMatching,typstLanguageExtension:r.typstLanguageExtension}})();try{return await qe}catch{return Ke=!0,qe=null,null}}function yt(t,e,r){let s=async b=>{if(b.length)for(let l of b){r?.(`\u6B63\u5728\u4E0A\u4F20 ${l.name||"\u56FE\u7247"}\u2026`);try{let u=await nt(l),p=u.snippet||`#pic("${u.url}", alt: "${l.name||"image"}")`;e.insertAtCursor(p+`
+`),E("\u56FE\u7247\u5DF2\u4E0A\u4F20\u5E76\u63D2\u5165","success")}catch(u){E(`\u56FE\u7247\u4E0A\u4F20\u5931\u8D25\uFF1A${u.message}`,"error")}finally{r?.("")}}};return t.addEventListener("paste",b=>{let l=Ve(b.clipboardData);l.length&&(b.preventDefault(),s(l))}),t.addEventListener("dragover",b=>{b.dataTransfer&&Array.from(b.dataTransfer.types||[]).includes("Files")&&(b.preventDefault(),t.classList.add("is-drop-target"))}),t.addEventListener("dragleave",b=>{b.target===t&&t.classList.remove("is-drop-target")}),t.addEventListener("drop",b=>{t.classList.remove("is-drop-target");let l=Ve(b.dataTransfer);l.length&&(b.preventDefault(),s(l))}),s}function gt(t,{value:e,placeholder:r,onChange:s,onSave:b}){let l=document.createElement("textarea");l.className="textarea textarea-mono",l.value=e||"",l.spellcheck=!1,r&&(l.placeholder=r),t.innerHTML="",t.appendChild(l);let u=!1;return l.addEventListener("compositionstart",()=>{u=!0}),l.addEventListener("compositionend",()=>{u=!1}),l.addEventListener("input",()=>{s?.(l.value)}),l.addEventListener("keydown",p=>{if((p.ctrlKey||p.metaKey)&&p.key.toLowerCase()==="s"){p.preventDefault(),p.stopPropagation(),b?.();return}if(p.key==="Tab"){p.preventDefault();let L=l.selectionStart,d=l.selectionEnd,h=l.value;if(p.shiftKey){let x=h.lastIndexOf(`
+`,L-1)+1;h.slice(x,x+2)==="  "&&(l.value=h.slice(0,x)+h.slice(x+2),l.selectionStart=Math.max(x,L-2),l.selectionEnd=Math.max(x,d-2),s?.(l.value))}else l.value=h.slice(0,L)+"  "+h.slice(d),l.selectionStart=l.selectionEnd=L+2,s?.(l.value)}}),{kind:"textarea",getValue:()=>l.value,setValue:p=>{l.value=p||""},getSelection:()=>({start:l.selectionStart??0,end:l.selectionEnd??0}),isFocused:()=>document.activeElement===l,getScrollTop:()=>l.scrollTop,isComposing:()=>u,onCompositionEnd:p=>l.addEventListener("compositionend",p,{once:!0}),insertAtCursor:p=>{let L=l.selectionStart??l.value.length,d=l.selectionEnd??l.value.length;l.value=l.value.slice(0,L)+p+l.value.slice(d);let h=L+p.length;l.selectionStart=l.selectionEnd=h,l.focus(),s?.(l.value)},jumpTo:(p,L=1)=>{let d=Math.max(1,Number(p)||1),h=Math.max(1,Number(L)||1),x=l.value.split(`
+`),k=Math.min(d,x.length),m=0;for(let q=0;q<k-1;q++)m+=x[q].length+1;let M=x[k-1]||"",g=Math.min(h-1,M.length),_=m+g;l.focus(),l.setSelectionRange(_,_);let f=window.getComputedStyle(l),S=parseFloat(f.lineHeight)||20;l.scrollTop=Math.max(0,(k-1)*S-l.clientHeight*.35)},destroy:()=>{l.remove()}}}function dt(t,{value:e,placeholder:r,onChange:s,onSave:b,enableUpload:l,onUploadStatus:u,onEngineReady:p}){let L=!1,d=gt(t,{value:e,placeholder:r,onChange:s,onSave:b}),h={getValue:()=>d.getValue(),setValue:k=>d.setValue(k),insertAtCursor:k=>d.insertAtCursor(k),jumpTo:(k,m)=>d.jumpTo?.(k,m),destroy:()=>{L=!0,d.destroy()},get kind(){return d.kind}},x=null;return l&&(x=yt(t,h,u)),h.uploadFiles=k=>x?.(k),bt().then(k=>{if(!k||L||!t.isConnected)return;let m=()=>{if(!(L||!t.isConnected))try{let M=d.getValue(),g=typeof d.isFocused=="function"?d.isFocused():!1,_=typeof d.getSelection=="function"?d.getSelection():{start:0,end:0},f=typeof d.getScrollTop=="function"?d.getScrollTop():0,S=D=>Math.max(0,Math.min(D,M.length)),q=S(_.start),B=S(_.end),{cmState:K,cmView:H,cmCommands:j,bracketMatching:Y,typstLanguageExtension:$}=k,N=$?$():[],z=[H.lineNumbers(),H.highlightActiveLine(),H.highlightActiveLineGutter?.(),Y?.(),...N,H.EditorView.lineWrapping,j.history(),H.EditorView.domEventHandlers({keydown(D){return(D.ctrlKey||D.metaKey)&&D.key.toLowerCase()==="s"?(D.preventDefault(),D.stopPropagation(),b?.(),!0):!1}}),H.keymap.of([j.indentWithTab,...j.defaultKeymap,...j.historyKeymap]),H.EditorView.updateListener.of(D=>{D.docChanged&&s?.(D.state.doc.toString())}),H.EditorView.theme({"&":{height:"100%",backgroundColor:"transparent"},".cm-gutters":{backgroundColor:"var(--admin-surface-alt)",borderRight:"1px solid var(--admin-border)",color:"var(--admin-text-muted)"},".cm-content":{padding:"12px 0"}})].filter(Boolean),G=K.EditorState.create({doc:M,selection:{anchor:q,head:B},extensions:z});d.destroy();let P=new H.EditorView({state:G,parent:t});f>0&&P.scrollDOM&&(P.scrollDOM.scrollTop=f),g&&P.focus(),d={kind:"codemirror6",getValue:()=>P.state.doc.toString(),setValue:D=>{P.dispatch({changes:{from:0,to:P.state.doc.length,insert:D||""}})},insertAtCursor:D=>{let O=P.state.selection.main;P.dispatch({changes:{from:O.from,to:O.to,insert:D},selection:{anchor:O.from+D.length}}),P.focus()},jumpTo:(D,O=1)=>{let Z=P.state.doc,oe=Math.max(1,Math.min(Number(D)||1,Z.lines)),ee=Z.line(oe),ue=Math.max(0,Math.min((Number(O)||1)-1,ee.length)),X=ee.from+ue;P.dispatch({selection:{anchor:X},effects:H.EditorView.scrollIntoView(X,{y:"center"})}),P.focus()},destroy:()=>P.destroy()},p?.("codemirror6")}catch{Ke=!0}};typeof d.isComposing=="function"&&d.isComposing()?d.onCompositionEnd?.(m):m()}),h}var ht={callout:`
+#callout(kind: "note", title: "\u63D0\u793A")[
+  \u5728\u8FD9\u91CC\u7F16\u5199\u63D0\u793A\u5185\u5BB9\u3002
+]
+`,pic:`
+#pic("https://example.com/image.png", alt: "\u56FE\u7247\u8BF4\u660E", caption: "\u56FE\u6CE8")
+`,frame:`
+#frame[
+  #rect(width: 100%, inset: 12pt, radius: 6pt, stroke: 0.8pt + luma(160))[
+    \u5728\u8FD9\u91CC\u7ED8\u5236 Typst \u77E2\u91CF\u56FE\u5F62
+  ]
+]
+`,math:`
+$
+  f(x) = integral_(-infinity)^(infinity) hat(f)(xi) e^(2 pi i xi x) d xi
+$
+`,code:'\n```rust\nfn main() {\n  println!("Hello, TyPress!");\n}\n```\n',table:`
+#table(
+  columns: (auto, 1fr, 1fr),
+  [*\u5217 1*], [*\u5217 2*], [*\u5217 3*],
+  [\u5185\u5BB9 A], [\u5185\u5BB9 B], [\u5185\u5BB9 C],
+)
+`};async function ze(t=null){ne(),a.editingPostId=t;let e={title:"",slug:"",summary:"",source_typ:`\u5728\u8FD9\u91CC\u5F00\u59CB\u4F7F\u7528 Typst \u5199\u4F5C\uFF08\u4E3B\u6807\u9898\u4F1A\u81EA\u52A8\u5728\u7F51\u9875\u4E0E PDF \u9875\u9996\u6E32\u67D3\uFF0C\u6B63\u6587\u5EFA\u8BAE\u4ECE\u4E8C\u7EA7\u6807\u9898 \`==\` \u5F00\u59CB\uFF09\u3002
 
-  submitImportBtn?.addEventListener('click', async () => {
-    if (!parsedBackup) return;
-    submitImportBtn.disabled = true;
-    submitImportBtn.textContent = '导入中…';
-    if (importErrorSlot) importErrorSlot.textContent = '';
-    try {
-      const res = await apiFetch('/api/admin/import', {
-        method: 'POST',
-        json: {
-          mode: importModeEl?.value || 'skip_existing',
-          import_templates: Boolean(importTemplatesEl?.checked),
-          import_settings: Boolean(importSettingsEl?.checked),
-          backup: parsedBackup,
-        },
-      });
-      const warnings = Array.isArray(res?.warnings) ? res.warnings : [];
-      const summary = `导入完成：新增 ${res?.created_posts ?? 0}，覆盖 ${res?.updated_posts ?? 0}，跳过 ${res?.skipped_posts ?? 0}${warnings.length ? `（${warnings.length} 条提示）` : ''}`;
-      toast(summary, warnings.length ? 'warning' : 'success', warnings.length ? 6000 : 3500);
-      if (importDialog?.open) importDialog.close();
-      await loadPosts();
-    } catch (err) {
-      if (importErrorSlot) importErrorSlot.textContent = `导入失败：${err.message}`;
-      toast(`导入失败：${err.message}`, 'error');
-      submitImportBtn.disabled = false;
-      submitImportBtn.textContent = '开始导入';
-    }
-  });
+== \u5F15\u8A00
 
-  await loadPosts();
-}
-
-// ---------------------------------------------------------------------------
-// Split-Screen Post Editor View
-// ---------------------------------------------------------------------------
-
-const QUICK_SNIPPETS = {
-  callout: '\n#callout(kind: "note", title: "提示")[\n  在这里编写提示内容。\n]\n',
-  pic: '\n#pic("https://example.com/image.png", alt: "图片说明", caption: "图注")\n',
-  frame: '\n#frame[\n  #rect(width: 100%, inset: 12pt, radius: 6pt, stroke: 0.8pt + luma(160))[\n    在这里绘制 Typst 矢量图形\n  ]\n]\n',
-  math: '\n$\n  f(x) = integral_(-infinity)^(infinity) hat(f)(xi) e^(2 pi i xi x) d xi\n$\n',
-  code: '\n```rust\nfn main() {\n  println!("Hello, TyPress!");\n}\n```\n',
-  table: '\n#table(\n  columns: (auto, 1fr, 1fr),\n  [*列 1*], [*列 2*], [*列 3*],\n  [内容 A], [内容 B], [内容 C],\n)\n',
-};
-
-async function renderEditorView(postId = null) {
-  cleanupActiveView();
-  state.editingPostId = postId;
-
-  let post = {
-    title: '',
-    slug: '',
-    summary: '',
-    source_typ: '在这里开始使用 Typst 写作（主标题会自动在网页与 PDF 页首渲染，正文建议从二级标题 `==` 开始）。\n\n== 引言\n\n$ E = m c^2 $\n',
-    status: 'draft',
-    kind: 'post',
-    pinned: false,
-    allow_pdf: true,
-    allow_source: false,
-    published_at: null,
-    tags: [],
-  };
-
-  if (postId) {
-    renderShell('posts', '<div class="admin-loading" style="min-height:60vh;">正在加载文章…</div>', { fullscreen: true });
-    try {
-      const loaded = await apiFetch(`/api/admin/posts/${encodeURIComponent(postId)}`);
-      post = {
-        ...post,
-        ...loaded,
-        kind: loaded.kind === 'page' ? 'page' : 'post',
-        pinned: Boolean(loaded.pinned),
-        allow_pdf: loaded.allow_pdf !== false && loaded.allow_pdf !== 0,
-        allow_source: Boolean(loaded.allow_source),
-        published_at: loaded.published_at || null,
-      };
-    } catch (err) {
-      if (err.message !== 'Unauthorized') {
-        toast(`无法加载文章：${err.message}`, 'error');
-        navigate('#/posts');
-      }
-      return;
-    }
-  }
-
-  const tagsStr = Array.isArray(post.tags)
-    ? post.tags.map((t) => (typeof t === 'string' ? t : t.name)).join(', ')
-    : '';
-
-  const view = renderShell(postId ? 'posts' : 'new', `
+$ E = m c^2 $
+`,status:"draft",kind:"post",pinned:!1,allow_pdf:!0,allow_source:!1,published_at:null,tags:[]};if(t){le("posts",'<div class="admin-loading" style="min-height:60vh;">\u6B63\u5728\u52A0\u8F7D\u6587\u7AE0\u2026</div>',{fullscreen:!0});try{let n=await A(`/api/admin/posts/${encodeURIComponent(t)}`);e={...e,...n,kind:n.kind==="page"?"page":"post",pinned:!!n.pinned,allow_pdf:n.allow_pdf!==!1&&n.allow_pdf!==0,allow_source:!!n.allow_source,published_at:n.published_at||null}}catch(n){n.message!=="Unauthorized"&&(E(`\u65E0\u6CD5\u52A0\u8F7D\u6587\u7AE0\uFF1A${n.message}`,"error"),ke("#/posts"));return}}let r=Array.isArray(e.tags)?e.tags.map(n=>typeof n=="string"?n:n.name).join(", "):"",s=le(t?"posts":"new",`
     <div class="editor-topbar">
       <div class="editor-topbar-left">
-        <a class="btn btn-sm btn-ghost editor-back-btn" href="#/posts" aria-label="返回列表">←<span class="hide-sm"> 返回列表</span></a>
-        <strong id="editor-heading" class="hide-sm">${postId ? (post.kind === 'page' ? '编辑独立页面' : '编辑文章') : '新建文章'}</strong>
+        <a class="btn btn-sm btn-ghost editor-back-btn" href="#/posts" aria-label="\u8FD4\u56DE\u5217\u8868">\u2190<span class="hide-sm"> \u8FD4\u56DE\u5217\u8868</span></a>
+        <strong id="editor-heading" class="hide-sm">${t?e.kind==="page"?"\u7F16\u8F91\u72EC\u7ACB\u9875\u9762":"\u7F16\u8F91\u6587\u7AE0":"\u65B0\u5EFA\u6587\u7AE0"}</strong>
         <span class="editor-save-state hide-sm" id="save-state"></span>
       </div>
       <div class="editor-topbar-right">
-        <button type="button" class="btn btn-sm btn-toggle-props editor-mobile-only" id="btn-toggle-props" aria-expanded="false" aria-controls="editor-meta-strip">属性</button>
+        <button type="button" class="btn btn-sm btn-toggle-props editor-mobile-only" id="btn-toggle-props" aria-expanded="false" aria-controls="editor-meta-strip">\u5C5E\u6027</button>
         <div class="editor-desktop-actions editor-desktop-only" id="editor-desktop-actions">
-          <button type="button" class="btn btn-sm" id="btn-revisions"${postId ? '' : ' hidden'}>历史版本</button>
-          <button type="button" class="btn btn-sm" id="btn-share-preview"${postId ? '' : ' hidden'}>私密分享</button>
-          <button type="button" class="btn btn-sm" id="btn-preview-pdf">预览 PDF</button>
-          ${postId && post.status === 'published' && post.slug
-            ? `<a class="btn btn-sm" id="btn-view-public" href="${getPublicUrl(post.slug, post.kind)}" target="_blank" rel="noopener">查看前台 ↗</a>`
-            : ''}
+          <button type="button" class="btn btn-sm" id="btn-revisions"${t?"":" hidden"}>\u5386\u53F2\u7248\u672C</button>
+          <button type="button" class="btn btn-sm" id="btn-share-preview"${t?"":" hidden"}>\u79C1\u5BC6\u5206\u4EAB</button>
+          <button type="button" class="btn btn-sm" id="btn-preview-pdf">\u9884\u89C8 PDF</button>
+          ${t&&e.status==="published"&&e.slug?`<a class="btn btn-sm" id="btn-view-public" href="${Se(e.slug,e.kind)}" target="_blank" rel="noopener">\u67E5\u770B\u524D\u53F0 \u2197</a>`:""}
         </div>
         <div class="editor-more-wrap editor-mobile-only" id="editor-more-wrap">
-          <button type="button" class="btn btn-sm" id="btn-editor-more" aria-expanded="false" aria-haspopup="menu" aria-controls="editor-more-menu">更多 ▾</button>
+          <button type="button" class="btn btn-sm" id="btn-editor-more" aria-expanded="false" aria-haspopup="menu" aria-controls="editor-more-menu">\u66F4\u591A \u25BE</button>
           <div class="editor-more-menu" id="editor-more-menu" role="menu" hidden>
-            <button type="button" class="editor-more-item" role="menuitem" id="btn-revisions-mobile"${postId ? '' : ' hidden'}>历史版本</button>
-            <button type="button" class="editor-more-item" role="menuitem" id="btn-share-preview-mobile"${postId ? '' : ' hidden'}>私密分享</button>
-            <button type="button" class="editor-more-item" role="menuitem" id="btn-preview-pdf-mobile">预览 PDF</button>
-            <a class="editor-more-item" role="menuitem" id="btn-view-public-mobile" href="${postId && post.status === 'published' && post.slug ? getPublicUrl(post.slug, post.kind) : '#'}" target="_blank" rel="noopener"${postId && post.status === 'published' && post.slug ? '' : ' hidden'}>查看前台 ↗</a>
+            <button type="button" class="editor-more-item" role="menuitem" id="btn-revisions-mobile"${t?"":" hidden"}>\u5386\u53F2\u7248\u672C</button>
+            <button type="button" class="editor-more-item" role="menuitem" id="btn-share-preview-mobile"${t?"":" hidden"}>\u79C1\u5BC6\u5206\u4EAB</button>
+            <button type="button" class="editor-more-item" role="menuitem" id="btn-preview-pdf-mobile">\u9884\u89C8 PDF</button>
+            <a class="editor-more-item" role="menuitem" id="btn-view-public-mobile" href="${t&&e.status==="published"&&e.slug?Se(e.slug,e.kind):"#"}" target="_blank" rel="noopener"${t&&e.status==="published"&&e.slug?"":" hidden"}>\u67E5\u770B\u524D\u53F0 \u2197</a>
           </div>
         </div>
-        <button type="button" class="btn btn-primary btn-sm" id="btn-save-post">保存<span class="hide-sm"> (Ctrl+S)</span></button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-save-post">\u4FDD\u5B58<span class="hide-sm"> (Ctrl+S)</span></button>
       </div>
     </div>
 
@@ -1238,89 +279,89 @@ async function renderEditorView(postId = null) {
 
     <div class="editor-meta-strip" id="editor-meta-strip">
       <div class="field editor-title-field">
-        <label for="post-title">标题</label>
-        <input class="input" id="post-title" type="text" placeholder="文章标题" value="${esc(post.title)}">
+        <label for="post-title">\u6807\u9898</label>
+        <input class="input" id="post-title" type="text" placeholder="\u6587\u7AE0\u6807\u9898" value="${i(e.title)}">
       </div>
       <div class="field editor-prop-field field-span-2">
         <label for="post-slug">Slug</label>
-        <input class="input" id="post-slug" type="text" placeholder="url-friendly-slug" value="${esc(post.slug)}">
+        <input class="input" id="post-slug" type="text" placeholder="url-friendly-slug" value="${i(e.slug)}">
       </div>
       <div class="field editor-prop-field field-span-2">
-        <label for="post-tags">标签（逗号分隔）</label>
-        <input class="input" id="post-tags" type="text" placeholder="typst, rust, notes" value="${esc(tagsStr)}">
+        <label for="post-tags">\u6807\u7B7E\uFF08\u9017\u53F7\u5206\u9694\uFF09</label>
+        <input class="input" id="post-tags" type="text" placeholder="typst, rust, notes" value="${i(r)}">
       </div>
       <div class="field editor-prop-field">
-        <label for="post-kind">类型</label>
+        <label for="post-kind">\u7C7B\u578B</label>
         <select class="select" id="post-kind">
-          <option value="post"${post.kind !== 'page' ? ' selected' : ''}>文章</option>
-          <option value="page"${post.kind === 'page' ? ' selected' : ''}>独立页面</option>
+          <option value="post"${e.kind!=="page"?" selected":""}>\u6587\u7AE0</option>
+          <option value="page"${e.kind==="page"?" selected":""}>\u72EC\u7ACB\u9875\u9762</option>
         </select>
       </div>
       <div class="field editor-prop-field">
-        <label for="post-status">状态</label>
+        <label for="post-status">\u72B6\u6001</label>
         <select class="select" id="post-status">
-          <option value="draft"${post.status === 'draft' ? ' selected' : ''}>草稿</option>
-          <option value="published"${post.status === 'published' ? ' selected' : ''}>已发布</option>
+          <option value="draft"${e.status==="draft"?" selected":""}>\u8349\u7A3F</option>
+          <option value="published"${e.status==="published"?" selected":""}>\u5DF2\u53D1\u5E03</option>
         </select>
       </div>
       <div class="field editor-prop-field field-span-2">
-        <label for="post-published-at" title="留空使用当前时间；设为未来时间可定时发布">发布时间（可选）</label>
-        <input class="input" id="post-published-at" type="datetime-local" value="${esc(toLocalDatetimeInput(post.published_at))}">
+        <label for="post-published-at" title="\u7559\u7A7A\u4F7F\u7528\u5F53\u524D\u65F6\u95F4\uFF1B\u8BBE\u4E3A\u672A\u6765\u65F6\u95F4\u53EF\u5B9A\u65F6\u53D1\u5E03">\u53D1\u5E03\u65F6\u95F4\uFF08\u53EF\u9009\uFF09</label>
+        <input class="input" id="post-published-at" type="datetime-local" value="${i(Te(e.published_at))}">
       </div>
     </div>
     <div class="editor-summary-row editor-prop-field">
-      <input class="input" id="post-summary" type="text" placeholder="简短摘要（用于首页列表与 RSS 描述）" value="${esc(post.summary || '')}">
+      <input class="input" id="post-summary" type="text" placeholder="\u7B80\u77ED\u6458\u8981\uFF08\u7528\u4E8E\u9996\u9875\u5217\u8868\u4E0E RSS \u63CF\u8FF0\uFF09" value="${i(e.summary||"")}">
       <div class="editor-flags">
         <label class="checkbox-label">
-          <input type="checkbox" id="post-pinned"${post.pinned ? ' checked' : ''}>
-          置顶
+          <input type="checkbox" id="post-pinned"${e.pinned?" checked":""}>
+          \u7F6E\u9876
         </label>
         <label class="checkbox-label">
-          <input type="checkbox" id="post-allow-pdf"${post.allow_pdf ? ' checked' : ''}>
-          允许导出 PDF
+          <input type="checkbox" id="post-allow-pdf"${e.allow_pdf?" checked":""}>
+          \u5141\u8BB8\u5BFC\u51FA PDF
         </label>
         <label class="checkbox-label">
-          <input type="checkbox" id="post-allow-source"${post.allow_source ? ' checked' : ''}>
-          允许源码 .typ
+          <input type="checkbox" id="post-allow-source"${e.allow_source?" checked":""}>
+          \u5141\u8BB8\u6E90\u7801 .typ
         </label>
       </div>
     </div>
 
-    <div class="editor-mobile-tabs" role="tablist" aria-label="编辑器视图切换">
-      <button type="button" class="editor-mobile-tab is-active" data-editor-tab="source" role="tab" aria-selected="true">源码</button>
-      <button type="button" class="editor-mobile-tab" data-editor-tab="preview" role="tab" aria-selected="false">预览 <span class="editor-tab-status" id="preview-status-mobile"></span></button>
+    <div class="editor-mobile-tabs" role="tablist" aria-label="\u7F16\u8F91\u5668\u89C6\u56FE\u5207\u6362">
+      <button type="button" class="editor-mobile-tab is-active" data-editor-tab="source" role="tab" aria-selected="true">\u6E90\u7801</button>
+      <button type="button" class="editor-mobile-tab" data-editor-tab="preview" role="tab" aria-selected="false">\u9884\u89C8 <span class="editor-tab-status" id="preview-status-mobile"></span></button>
     </div>
 
     <div class="editor-split" id="editor-split" data-mobile-tab="source">
       <section class="editor-pane editor-pane-source">
         <div class="editor-pane-header">
-          <span>Typst 源码 · <span id="editor-engine-label">textarea</span></span>
+          <span>Typst \u6E90\u7801 \xB7 <span id="editor-engine-label">textarea</span></span>
           <div class="editor-pane-tools">
             <span id="upload-status" style="color:var(--admin-accent);font-weight:500;"></span>
             <input type="file" id="typ-file-input" accept=".typ,text/plain" hidden>
             <input type="file" id="image-file-input" accept="image/*" multiple hidden>
-            <button type="button" class="btn btn-sm" id="btn-import-typ">导入 .typ</button>
-            <button type="button" class="btn btn-sm" id="btn-upload-image">上传图片</button>
+            <button type="button" class="btn btn-sm" id="btn-import-typ">\u5BFC\u5165 .typ</button>
+            <button type="button" class="btn btn-sm" id="btn-upload-image">\u4E0A\u4F20\u56FE\u7247</button>
           </div>
         </div>
-        <div class="editor-quick-bar" aria-label="快捷插入">
+        <div class="editor-quick-bar" aria-label="\u5FEB\u6377\u63D2\u5165">
           <button type="button" class="btn btn-xs" data-insert="callout">Callout</button>
-          <button type="button" class="btn btn-xs" data-insert="pic">图片</button>
-          <button type="button" class="btn btn-xs" data-insert="frame">SVG 框</button>
-          <button type="button" class="btn btn-xs" data-insert="math">公式块</button>
-          <button type="button" class="btn btn-xs" data-insert="code">代码块</button>
-          <button type="button" class="btn btn-xs" data-insert="table">表格</button>
+          <button type="button" class="btn btn-xs" data-insert="pic">\u56FE\u7247</button>
+          <button type="button" class="btn btn-xs" data-insert="frame">SVG \u6846</button>
+          <button type="button" class="btn btn-xs" data-insert="math">\u516C\u5F0F\u5757</button>
+          <button type="button" class="btn btn-xs" data-insert="code">\u4EE3\u7801\u5757</button>
+          <button type="button" class="btn btn-xs" data-insert="table">\u8868\u683C</button>
           <span class="quick-bar-sep editor-mobile-only" aria-hidden="true"></span>
-          <button type="button" class="btn btn-xs editor-mobile-only" id="btn-upload-image-mobile">上传图片</button>
-          <button type="button" class="btn btn-xs editor-mobile-only" id="btn-import-typ-mobile">导入 .typ</button>
+          <button type="button" class="btn btn-xs editor-mobile-only" id="btn-upload-image-mobile">\u4E0A\u4F20\u56FE\u7247</button>
+          <button type="button" class="btn btn-xs editor-mobile-only" id="btn-import-typ-mobile">\u5BFC\u5165 .typ</button>
         </div>
         <div class="editor-host" id="source-editor-host"></div>
       </section>
 
       <section class="editor-pane editor-pane-preview">
         <div class="editor-pane-header">
-          <span>实时 HTML 预览</span>
-          <span id="preview-status" style="color:var(--admin-text-muted);font-weight:400;">就绪</span>
+          <span>\u5B9E\u65F6 HTML \u9884\u89C8</span>
+          <span id="preview-status" style="color:var(--admin-text-muted);font-weight:400;">\u5C31\u7EEA</span>
         </div>
         <div class="preview-scroll">
           <div class="prose typ-content" id="preview-output"></div>
@@ -1330,1434 +371,351 @@ async function renderEditorView(postId = null) {
 
     <div class="diagnostics-bar" id="diagnostics-bar">
       <div class="diagnostics-header">
-        <span class="diag-ok">编译正常</span>
+        <span class="diag-ok">\u7F16\u8BD1\u6B63\u5E38</span>
       </div>
     </div>
 
-    <dialog id="revisions-dialog" class="admin-modal admin-modal-wide" aria-label="历史版本">
+    <dialog id="revisions-dialog" class="admin-modal admin-modal-wide" aria-label="\u5386\u53F2\u7248\u672C">
       <div class="admin-modal-box">
         <div class="admin-modal-header">
-          <h2 class="admin-modal-title">文章历史版本</h2>
-          <button type="button" class="btn btn-sm btn-ghost" id="btn-close-revisions">关闭</button>
+          <h2 class="admin-modal-title">\u6587\u7AE0\u5386\u53F2\u7248\u672C</h2>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-close-revisions">\u5173\u95ED</button>
         </div>
         <div id="revisions-body" class="revisions-layout">
-          <div class="empty-row">正在加载…</div>
+          <div class="empty-row">\u6B63\u5728\u52A0\u8F7D\u2026</div>
         </div>
       </div>
     </dialog>
 
-    <dialog id="share-dialog" class="admin-modal" aria-label="私密草稿预览分享">
+    <dialog id="share-dialog" class="admin-modal" aria-label="\u79C1\u5BC6\u8349\u7A3F\u9884\u89C8\u5206\u4EAB">
       <div class="admin-modal-box">
         <div class="admin-modal-header">
-          <h2 class="admin-modal-title">私密预览分享</h2>
-          <button type="button" class="btn btn-sm btn-ghost" id="btn-close-share">关闭</button>
+          <h2 class="admin-modal-title">\u79C1\u5BC6\u9884\u89C8\u5206\u4EAB</h2>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-close-share">\u5173\u95ED</button>
         </div>
         <div class="admin-modal-body" id="share-body">
-          <p class="field-hint" style="margin:0 0 12px;">生成有时效的私密链接，无需登录即可预览草稿或定时发布的文章（自动标记 noindex）。</p>
+          <p class="field-hint" style="margin:0 0 12px;">\u751F\u6210\u6709\u65F6\u6548\u7684\u79C1\u5BC6\u94FE\u63A5\uFF0C\u65E0\u9700\u767B\u5F55\u5373\u53EF\u9884\u89C8\u8349\u7A3F\u6216\u5B9A\u65F6\u53D1\u5E03\u7684\u6587\u7AE0\uFF08\u81EA\u52A8\u6807\u8BB0 noindex\uFF09\u3002</p>
           <div class="share-create-row">
-            <select class="select" id="share-ttl" aria-label="有效期">
-              <option value="24">有效期 24 小时</option>
-              <option value="72" selected>有效期 72 小时</option>
-              <option value="168">有效期 7 天</option>
+            <select class="select" id="share-ttl" aria-label="\u6709\u6548\u671F">
+              <option value="24">\u6709\u6548\u671F 24 \u5C0F\u65F6</option>
+              <option value="72" selected>\u6709\u6548\u671F 72 \u5C0F\u65F6</option>
+              <option value="168">\u6709\u6548\u671F 7 \u5929</option>
             </select>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-create-share-token">生成预览链接</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-create-share-token">\u751F\u6210\u9884\u89C8\u94FE\u63A5</button>
           </div>
           <div id="share-new-link-slot"></div>
-          <div style="font-size:12px;font-weight:600;color:var(--admin-text-secondary);margin-bottom:6px;">有效链接</div>
-          <div id="share-tokens-slot" class="field-hint">正在加载…</div>
+          <div style="font-size:12px;font-weight:600;color:var(--admin-text-secondary);margin-bottom:6px;">\u6709\u6548\u94FE\u63A5</div>
+          <div id="share-tokens-slot" class="field-hint">\u6B63\u5728\u52A0\u8F7D\u2026</div>
         </div>
         <div class="admin-modal-footer">
-          <button type="button" class="btn btn-sm btn-danger" id="btn-revoke-share-tokens">撤销全部链接</button>
-          <button type="button" class="btn btn-sm" id="btn-close-share-footer">完成</button>
+          <button type="button" class="btn btn-sm btn-danger" id="btn-revoke-share-tokens">\u64A4\u9500\u5168\u90E8\u94FE\u63A5</button>
+          <button type="button" class="btn btn-sm" id="btn-close-share-footer">\u5B8C\u6210</button>
         </div>
       </div>
     </dialog>
-  `, { fullscreen: true });
-
-  const editorHeadingEl = view.querySelector('#editor-heading');
-  const desktopActionsEl = view.querySelector('#editor-desktop-actions');
-  const propsToggleBtnEl = view.querySelector('#btn-toggle-props');
-  const moreWrapEl = view.querySelector('#editor-more-wrap');
-  const moreBtnEl = view.querySelector('#btn-editor-more');
-  const moreMenuEl = view.querySelector('#editor-more-menu');
-  const editorSplitEl = view.querySelector('#editor-split');
-  const saveBtnEl = view.querySelector('#btn-save-post');
-  const saveStateEl = view.querySelector('#save-state');
-  const draftRecoverySlot = view.querySelector('#draft-recovery-slot');
-  const revisionsBtnEl = view.querySelector('#btn-revisions');
-  const revisionsBtnMobileEl = view.querySelector('#btn-revisions-mobile');
-  const shareBtnEl = view.querySelector('#btn-share-preview');
-  const shareBtnMobileEl = view.querySelector('#btn-share-preview-mobile');
-  const viewPublicMobileEl = view.querySelector('#btn-view-public-mobile');
-  const titleEl = view.querySelector('#post-title');
-  const slugEl = view.querySelector('#post-slug');
-  const tagsEl = view.querySelector('#post-tags');
-  const kindEl = view.querySelector('#post-kind');
-  const statusEl = view.querySelector('#post-status');
-  const publishedAtEl = view.querySelector('#post-published-at');
-  const summaryEl = view.querySelector('#post-summary');
-  const pinnedEl = view.querySelector('#post-pinned');
-  const allowPdfEl = view.querySelector('#post-allow-pdf');
-  const allowSourceEl = view.querySelector('#post-allow-source');
-  const previewOutEl = view.querySelector('#preview-output');
-  const previewStatusEl = view.querySelector('#preview-status');
-  const previewStatusMobileEl = view.querySelector('#preview-status-mobile');
-  const diagBarEl = view.querySelector('#diagnostics-bar');
-  const uploadStatusEl = view.querySelector('#upload-status');
-  const engineLabelEl = view.querySelector('#editor-engine-label');
-  const sourceHost = view.querySelector('#source-editor-host');
-  const revisionsDialog = view.querySelector('#revisions-dialog');
-  const revisionsBody = view.querySelector('#revisions-body');
-  const shareDialog = view.querySelector('#share-dialog');
-  const shareNewSlot = view.querySelector('#share-new-link-slot');
-  const shareTokensSlot = view.querySelector('#share-tokens-slot');
-
-  function setEditorMobileTab(tab) {
-    const nextTab = tab === 'preview' ? 'preview' : 'source';
-    if (editorSplitEl) editorSplitEl.dataset.mobileTab = nextTab;
-    view.querySelectorAll('[data-editor-tab]').forEach((b) => {
-      const isAct = b.getAttribute('data-editor-tab') === nextTab;
-      b.classList.toggle('is-active', isAct);
-      b.setAttribute('aria-selected', isAct ? 'true' : 'false');
-    });
-  }
-
-  let publishedAtTouched = false;
-  let slugTouched = Boolean(postId || post.slug);
-
-  function getDraftKey(id = state.editingPostId) {
-    return `typress-draft:${id || 'new'}`;
-  }
-
-  function clearLocalDraft(id = state.editingPostId) {
-    try {
-      localStorage.removeItem(getDraftKey(id));
-      localStorage.removeItem('typress-draft:new');
-    } catch {}
-    if (draftRecoverySlot) draftRecoverySlot.innerHTML = '';
-  }
-
-  function saveLocalDraftNow() {
-    if (!titleEl.isConnected) return;
-    try {
-      const payload = {
-        title: titleEl.value,
-        slug: slugEl.value,
-        summary: summaryEl.value,
-        tags: tagsEl.value,
-        kind: kindEl.value === 'page' ? 'page' : 'post',
-        status: statusEl.value,
-        pinned: pinnedEl.checked,
-        allow_pdf: allowPdfEl.checked,
-        allow_source: allowSourceEl.checked,
-        published_at_local: publishedAtEl.value,
-        published_at_touched: publishedAtTouched,
-        source_typ: state.editorInstance ? state.editorInstance.getValue() : post.source_typ,
-        savedAt: new Date().toISOString(),
-      };
-      localStorage.setItem(getDraftKey(), JSON.stringify(payload));
-    } catch {}
-  }
-
-  function scheduleDraftSave() {
-    if (state.draftSaveTimer) window.clearTimeout(state.draftSaveTimer);
-    state.draftSaveTimer = window.setTimeout(saveLocalDraftNow, 800);
-  }
-
-  function syncPublicViewLink(slug, status, kind) {
-    let link = view.querySelector('#btn-view-public');
-    const shouldShow = Boolean(state.editingPostId && slug && status === 'published');
-    if (shouldShow) {
-      const href = getPublicUrl(slug, kind);
-      if (!link && desktopActionsEl) {
-        link = document.createElement('a');
-        link.id = 'btn-view-public';
-        link.className = 'btn btn-sm';
-        link.target = '_blank';
-        link.rel = 'noopener';
-        link.textContent = '查看前台 ↗';
-        desktopActionsEl.appendChild(link);
-      }
-      if (link) {
-        link.href = href;
-        link.hidden = false;
-      }
-      if (viewPublicMobileEl) {
-        viewPublicMobileEl.href = href;
-        viewPublicMobileEl.hidden = false;
-      }
-    } else {
-      if (link) link.remove();
-      if (viewPublicMobileEl) {
-        viewPublicMobileEl.href = '#';
-        viewPublicMobileEl.hidden = true;
-      }
-    }
-  }
-
-  function getEffectivePublishedAt() {
-    return publishedAtTouched
-      ? fromLocalDatetimeInput(publishedAtEl.value)
-      : (post.published_at || null);
-  }
-
-  function getParsedTags() {
-    return tagsEl.value
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-
-  function markDirty() {
-    state.dirty = true;
-    if (saveStateEl) saveStateEl.textContent = '未保存更改';
-    scheduleDraftSave();
-  }
-
-  slugEl.addEventListener('input', () => { slugTouched = true; markDirty(); });
-  titleEl.addEventListener('input', () => {
-    if (!slugTouched) slugEl.value = slugify(titleEl.value);
-    markDirty();
-    schedulePreview();
-  });
-  [tagsEl, summaryEl].forEach((el) => {
-    el.addEventListener('input', () => {
-      markDirty();
-      schedulePreview();
-    });
-  });
-  publishedAtEl.addEventListener('input', () => {
-    publishedAtTouched = true;
-    markDirty();
-    schedulePreview();
-  });
-  publishedAtEl.addEventListener('change', () => {
-    publishedAtTouched = true;
-    markDirty();
-    schedulePreview();
-  });
-  [kindEl, statusEl, pinnedEl, allowPdfEl, allowSourceEl].forEach((el) => {
-    el.addEventListener('change', () => {
-      if (el === kindEl && editorHeadingEl && state.editingPostId) {
-        editorHeadingEl.textContent = kindEl.value === 'page' ? '编辑独立页面' : '编辑文章';
-      }
-      markDirty();
-    });
-  });
-
-  function renderDiagnostics(diagnostics = [], ok = true) {
-    if (!diagnostics.length) {
-      diagBarEl.innerHTML = `<div class="diagnostics-header"><span class="${ok ? 'diag-ok' : 'diag-error'}">${ok ? '编译正常 · 无错误或警告' : '编译失败'}</span></div>`;
-      return;
-    }
-    const errCount = diagnostics.filter((d) => d.severity === 'error').length;
-    const warnCount = diagnostics.length - errCount;
-    diagBarEl.innerHTML = `
+  `,{fullscreen:!0}),b=s.querySelector("#editor-heading"),l=s.querySelector("#editor-desktop-actions"),u=s.querySelector("#btn-toggle-props"),p=s.querySelector("#editor-more-wrap"),L=s.querySelector("#btn-editor-more"),d=s.querySelector("#editor-more-menu"),h=s.querySelector("#editor-split"),x=s.querySelector("#btn-save-post"),k=s.querySelector("#save-state"),m=s.querySelector("#draft-recovery-slot"),M=s.querySelector("#btn-revisions"),g=s.querySelector("#btn-revisions-mobile"),_=s.querySelector("#btn-share-preview"),f=s.querySelector("#btn-share-preview-mobile"),S=s.querySelector("#btn-view-public-mobile"),q=s.querySelector("#post-title"),B=s.querySelector("#post-slug"),K=s.querySelector("#post-tags"),H=s.querySelector("#post-kind"),j=s.querySelector("#post-status"),Y=s.querySelector("#post-published-at"),$=s.querySelector("#post-summary"),N=s.querySelector("#post-pinned"),z=s.querySelector("#post-allow-pdf"),G=s.querySelector("#post-allow-source"),P=s.querySelector("#preview-output"),D=s.querySelector("#preview-status"),O=s.querySelector("#preview-status-mobile"),Z=s.querySelector("#diagnostics-bar"),oe=s.querySelector("#upload-status"),ee=s.querySelector("#editor-engine-label"),ue=s.querySelector("#source-editor-host"),X=s.querySelector("#revisions-dialog"),be=s.querySelector("#revisions-body"),se=s.querySelector("#share-dialog"),pe=s.querySelector("#share-new-link-slot"),ye=s.querySelector("#share-tokens-slot");function Xe(n){let o=n==="preview"?"preview":"source";h&&(h.dataset.mobileTab=o),s.querySelectorAll("[data-editor-tab]").forEach(c=>{let y=c.getAttribute("data-editor-tab")===o;c.classList.toggle("is-active",y),c.setAttribute("aria-selected",y?"true":"false")})}let me=!1,ge=!!(t||e.slug);function Ie(n=a.editingPostId){return`typress-draft:${n||"new"}`}function Pe(n=a.editingPostId){try{localStorage.removeItem(Ie(n)),localStorage.removeItem("typress-draft:new")}catch{}m&&(m.innerHTML="")}function ut(){if(q.isConnected)try{let n={title:q.value,slug:B.value,summary:$.value,tags:K.value,kind:H.value==="page"?"page":"post",status:j.value,pinned:N.checked,allow_pdf:z.checked,allow_source:G.checked,published_at_local:Y.value,published_at_touched:me,source_typ:a.editorInstance?a.editorInstance.getValue():e.source_typ,savedAt:new Date().toISOString()};localStorage.setItem(Ie(),JSON.stringify(n))}catch{}}function pt(){a.draftSaveTimer&&window.clearTimeout(a.draftSaveTimer),a.draftSaveTimer=window.setTimeout(ut,800)}function Qe(n,o,c){let y=s.querySelector("#btn-view-public");if(!!(a.editingPostId&&n&&o==="published")){let C=Se(n,c);!y&&l&&(y=document.createElement("a"),y.id="btn-view-public",y.className="btn btn-sm",y.target="_blank",y.rel="noopener",y.textContent="\u67E5\u770B\u524D\u53F0 \u2197",l.appendChild(y)),y&&(y.href=C,y.hidden=!1),S&&(S.href=C,S.hidden=!1)}else y&&y.remove(),S&&(S.href="#",S.hidden=!0)}function De(){return me?ot(Y.value):e.published_at||null}function He(){return K.value.split(",").map(n=>n.trim()).filter(Boolean)}function re(){a.dirty=!0,k&&(k.textContent="\u672A\u4FDD\u5B58\u66F4\u6539"),pt()}B.addEventListener("input",()=>{ge=!0,re()}),q.addEventListener("input",()=>{ge||(B.value=Me(q.value)),re(),he()}),[K,$].forEach(n=>{n.addEventListener("input",()=>{re(),he()})}),Y.addEventListener("input",()=>{me=!0,re(),he()}),Y.addEventListener("change",()=>{me=!0,re(),he()}),[H,j,N,z,G].forEach(n=>{n.addEventListener("change",()=>{n===H&&b&&a.editingPostId&&(b.textContent=H.value==="page"?"\u7F16\u8F91\u72EC\u7ACB\u9875\u9762":"\u7F16\u8F91\u6587\u7AE0"),re()})});function $e(n=[],o=!0){if(!n.length){Z.innerHTML=`<div class="diagnostics-header"><span class="${o?"diag-ok":"diag-error"}">${o?"\u7F16\u8BD1\u6B63\u5E38 \xB7 \u65E0\u9519\u8BEF\u6216\u8B66\u544A":"\u7F16\u8BD1\u5931\u8D25"}</span></div>`;return}let c=n.filter(w=>w.severity==="error").length,y=n.length-c;Z.innerHTML=`
       <div class="diagnostics-header">
-        <span class="${errCount ? 'diag-error' : 'diag-warning'}">
-          ${errCount ? `${errCount} 个错误` : ''}${errCount && warnCount ? ' · ' : ''}${warnCount ? `${warnCount} 个警告` : ''}
+        <span class="${c?"diag-error":"diag-warning"}">
+          ${c?`${c} \u4E2A\u9519\u8BEF`:""}${c&&y?" \xB7 ":""}${y?`${y} \u4E2A\u8B66\u544A`:""}
         </span>
       </div>
       <ul class="diag-list">
-        ${diagnostics.map((d) => {
-          const fileName = d.file || 'post.typ';
-          const lineNum = Number(d.line);
-          const colNum = Number(d.column) || 1;
-          const canJump = fileName === 'post.typ' && Number.isInteger(lineNum) && lineNum >= 1;
-          return `
-            <li class="diag-item ${d.severity === 'error' ? 'is-error' : 'is-warning'}${canJump ? ' is-clickable' : ''}"${canJump ? ` data-jump-line="${lineNum}" data-jump-col="${colNum}" tabindex="0" role="button" title="点击跳转到第 ${lineNum} 行第 ${colNum} 列"` : ''}>
+        ${n.map(w=>{let C=w.file||"post.typ",v=Number(w.line),F=Number(w.column)||1,U=C==="post.typ"&&Number.isInteger(v)&&v>=1;return`
+            <li class="diag-item ${w.severity==="error"?"is-error":"is-warning"}${U?" is-clickable":""}"${U?` data-jump-line="${v}" data-jump-col="${F}" tabindex="0" role="button" title="\u70B9\u51FB\u8DF3\u8F6C\u5230\u7B2C ${v} \u884C\u7B2C ${F} \u5217"`:""}>
               <div>
-                <strong>[${esc(d.severity)}]</strong> ${esc(fileName)}:${esc(d.line ?? '?')}:${esc(d.column ?? '?')} — ${esc(d.message)}
-                ${canJump ? '<span class="diag-jump-hint">点击跳转 ↗</span>' : ''}
+                <strong>[${i(w.severity)}]</strong> ${i(C)}:${i(w.line??"?")}:${i(w.column??"?")} \u2014 ${i(w.message)}
+                ${U?'<span class="diag-jump-hint">\u70B9\u51FB\u8DF3\u8F6C \u2197</span>':""}
               </div>
-              ${Array.isArray(d.hints) && d.hints.length
-                ? d.hints.map((h) => `<div class="diag-hint">提示：${esc(h)}</div>`).join('')
-                : ''}
+              ${Array.isArray(w.hints)&&w.hints.length?w.hints.map(V=>`<div class="diag-hint">\u63D0\u793A\uFF1A${i(V)}</div>`).join(""):""}
             </li>
-          `;
-        }).join('')}
+          `}).join("")}
       </ul>
-    `;
-
-    diagBarEl.querySelectorAll('.diag-item.is-clickable').forEach((itemEl) => {
-      const jump = () => {
-        const line = parseInt(itemEl.getAttribute('data-jump-line'), 10);
-        const col = parseInt(itemEl.getAttribute('data-jump-col'), 10) || 1;
-        setEditorMobileTab('source');
-        if (!Number.isNaN(line) && state.editorInstance?.jumpTo) {
-          state.editorInstance.jumpTo(line, col);
-        }
-      };
-      itemEl.addEventListener('click', jump);
-      itemEl.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          jump();
-        }
-      });
-    });
-  }
-
-  let previewSeq = 0;
-  async function runPreview() {
-    const seq = ++previewSeq;
-    const source_typ = state.editorInstance ? state.editorInstance.getValue() : post.source_typ;
-    previewStatusEl.textContent = '编译中…';
-    if (previewStatusMobileEl) previewStatusMobileEl.textContent = '· 编译中';
-    try {
-      const data = await apiFetch('/api/admin/preview', {
-        method: 'POST',
-        json: {
-          title: titleEl.value.trim() || 'Untitled',
-          summary: summaryEl.value.trim(),
-          tags: getParsedTags(),
-          published_at: getEffectivePublishedAt(),
-          source_typ,
-          template_code: null,
-        },
-      });
-      if (seq !== previewSeq || !previewOutEl.isConnected) return;
-      if (typeof data.custom_css === 'string') {
-        updatePreviewCustomCss(data.custom_css);
-      }
-      if (typeof data.html === 'string') {
-        previewOutEl.innerHTML = data.html;
-      }
-      renderDiagnostics(data.diagnostics || [], data.ok !== false);
-      previewStatusEl.textContent = data.ok === false ? '有编译错误' : '已更新';
-      if (previewStatusMobileEl) {
-        previewStatusMobileEl.textContent = data.ok === false ? '· 有错误' : '';
-      }
-    } catch (err) {
-      if (seq !== previewSeq || !previewOutEl.isConnected) return;
-      previewStatusEl.textContent = '预览失败';
-      if (previewStatusMobileEl) previewStatusMobileEl.textContent = '· 失败';
-      renderDiagnostics([{ severity: 'error', file: 'post.typ', line: 1, column: 1, message: err.message, hints: [] }], false);
-    }
-  }
-
-  function schedulePreview() {
-    if (state.previewTimer) window.clearTimeout(state.previewTimer);
-    state.previewTimer = window.setTimeout(runPreview, 300);
-  }
-
-  let isSaving = false;
-
-  async function savePost() {
-    if (isSaving) return;
-    const title = titleEl.value.trim();
-    if (!title) {
-      toast('请填写文章标题', 'error');
-      titleEl.focus();
-      return;
-    }
-    const slug = slugEl.value.trim() || slugify(title);
-    slugEl.value = slug;
-    const tags = getParsedTags();
-    const kind = kindEl.value === 'page' ? 'page' : 'post';
-    const payload = {
-      title,
-      slug,
-      summary: summaryEl.value.trim(),
-      source_typ: state.editorInstance ? state.editorInstance.getValue() : post.source_typ,
-      status: statusEl.value,
-      kind,
-      pinned: pinnedEl.checked,
-      allow_pdf: allowPdfEl.checked,
-      allow_source: allowSourceEl.checked,
-      published_at: getEffectivePublishedAt(),
-      tags,
-    };
-
-    isSaving = true;
-    saveBtnEl.disabled = true;
-    saveStateEl.textContent = '保存中…';
-    try {
-      let saved;
-      if (state.editingPostId) {
-        saved = await apiFetch(`/api/admin/posts/${encodeURIComponent(state.editingPostId)}`, {
-          method: 'PUT',
-          json: payload,
-        });
-      } else {
-        saved = await apiFetch('/api/admin/posts', {
-          method: 'POST',
-          json: payload,
-        });
-      }
-      const savedPost = saved?.post || saved;
-      if (!state.editingPostId && savedPost && savedPost.id) {
-        state.editingPostId = savedPost.id;
-        const nextHash = `#/posts/${encodeURIComponent(savedPost.id)}`;
-        window.history.replaceState(null, '', nextHash);
-        state.lastHash = nextHash;
-      }
-      if (state.editingPostId) {
-        if (editorHeadingEl) {
-          editorHeadingEl.textContent = kind === 'page' ? '编辑独立页面' : '编辑文章';
-        }
-        if (revisionsBtnEl) revisionsBtnEl.hidden = false;
-        if (revisionsBtnMobileEl) revisionsBtnMobileEl.hidden = false;
-        if (shareBtnEl) shareBtnEl.hidden = false;
-        if (shareBtnMobileEl) shareBtnMobileEl.hidden = false;
-      }
-      const resolvedSlug = (savedPost && typeof savedPost.slug === 'string' && savedPost.slug)
-        ? savedPost.slug
-        : slug;
-      if (resolvedSlug) {
-        slugEl.value = resolvedSlug;
-        slugTouched = true;
-      }
-      if (savedPost && 'published_at' in savedPost) {
-        post.published_at = savedPost.published_at || null;
-        publishedAtEl.value = toLocalDatetimeInput(post.published_at);
-        publishedAtTouched = false;
-      }
-      syncPublicViewLink(resolvedSlug, statusEl.value, kind);
-
-      if (state.draftSaveTimer) {
-        window.clearTimeout(state.draftSaveTimer);
-        state.draftSaveTimer = null;
-      }
-      clearLocalDraft(state.editingPostId);
-
-      const diagnostics = Array.isArray(saved?.diagnostics) ? saved.diagnostics : [];
-      const compiledOk = saved?.compiled_ok !== false && !diagnostics.some((d) => d.severity === 'error');
-      state.dirty = false;
-      saveStateEl.textContent = compiledOk
-        ? `已保存于 ${new Date().toLocaleTimeString()}`
-        : `已保存（存在编译错误）· ${new Date().toLocaleTimeString()}`;
-      if (compiledOk) {
-        toast('已保存', 'success');
-      } else {
-        toast('草稿已保存（存在编译错误）', 'warning', 4500);
-      }
-      if (saved && (Array.isArray(saved.diagnostics) || saved.compiled_ok === false)) {
-        renderDiagnostics(diagnostics, compiledOk);
-      }
-    } catch (err) {
-      saveStateEl.textContent = '保存失败';
-      toast(`保存失败：${err.message}`, 'error');
-      if (err.data && Array.isArray(err.data.diagnostics)) {
-        renderDiagnostics(err.data.diagnostics, false);
-      }
-    } finally {
-      isSaving = false;
-      saveBtnEl.disabled = false;
-    }
-  }
-
-  function computeLineDiff(oldText, newText) {
-    const oldLines = String(oldText ?? '').replace(/\r\n/g, '\n').split('\n');
-    const newLines = String(newText ?? '').replace(/\r\n/g, '\n').split('\n');
-    if (oldLines.length === newLines.length && oldLines.every((l, i) => l === newLines[i])) {
-      return { ops: [], added: 0, removed: 0, identical: true };
-    }
-
-    let prefix = 0;
-    const minLen = Math.min(oldLines.length, newLines.length);
-    while (prefix < minLen && oldLines[prefix] === newLines[prefix]) {
-      prefix += 1;
-    }
-    let suffix = 0;
-    while (
-      suffix < minLen - prefix &&
-      oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
-    ) {
-      suffix += 1;
-    }
-
-    const midOld = oldLines.slice(prefix, oldLines.length - suffix);
-    const midNew = newLines.slice(prefix, newLines.length - suffix);
-    const m = midOld.length;
-    const n = midNew.length;
-
-    const ops = [];
-    for (let i = 0; i < prefix; i++) {
-      ops.push({ type: 'ctx', text: oldLines[i], oldNo: i + 1, newNo: i + 1 });
-    }
-
-    let added = 0;
-    let removed = 0;
-    if (m * n <= 1000000) {
-      const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
-      for (let i = m - 1; i >= 0; i--) {
-        for (let j = n - 1; j >= 0; j--) {
-          if (midOld[i] === midNew[j]) {
-            dp[i][j] = dp[i + 1][j + 1] + 1;
-          } else {
-            dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
-          }
-        }
-      }
-      let i = 0;
-      let j = 0;
-      while (i < m && j < n) {
-        if (midOld[i] === midNew[j]) {
-          ops.push({ type: 'ctx', text: midOld[i], oldNo: prefix + i + 1, newNo: prefix + j + 1 });
-          i += 1;
-          j += 1;
-        } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-          ops.push({ type: 'del', text: midOld[i], oldNo: prefix + i + 1, newNo: null });
-          removed += 1;
-          i += 1;
-        } else {
-          ops.push({ type: 'add', text: midNew[j], oldNo: null, newNo: prefix + j + 1 });
-          added += 1;
-          j += 1;
-        }
-      }
-      while (i < m) {
-        ops.push({ type: 'del', text: midOld[i], oldNo: prefix + i + 1, newNo: null });
-        removed += 1;
-        i += 1;
-      }
-      while (j < n) {
-        ops.push({ type: 'add', text: midNew[j], oldNo: null, newNo: prefix + j + 1 });
-        added += 1;
-        j += 1;
-      }
-    } else {
-      for (let i = 0; i < m; i++) {
-        ops.push({ type: 'del', text: midOld[i], oldNo: prefix + i + 1, newNo: null });
-        removed += 1;
-      }
-      for (let j = 0; j < n; j++) {
-        ops.push({ type: 'add', text: midNew[j], oldNo: null, newNo: prefix + j + 1 });
-        added += 1;
-      }
-    }
-
-    const oldTailStart = oldLines.length - suffix;
-    const newTailStart = newLines.length - suffix;
-    for (let k = 0; k < suffix; k++) {
-      ops.push({
-        type: 'ctx',
-        text: oldLines[oldTailStart + k],
-        oldNo: oldTailStart + k + 1,
-        newNo: newTailStart + k + 1,
-      });
-    }
-
-    return { ops, added, removed, identical: false };
-  }
-
-  async function previewPdf() {
-    const btns = [
-      view.querySelector('#btn-preview-pdf'),
-      view.querySelector('#btn-preview-pdf-mobile'),
-    ].filter(Boolean);
-    btns.forEach((b) => {
-      b.disabled = true;
-      b.textContent = '生成 PDF…';
-    });
-    try {
-      const blob = await apiFetch('/api/admin/preview/pdf', {
-        method: 'POST',
-        responseType: 'blob',
-        json: {
-          title: titleEl.value.trim() || 'Untitled',
-          summary: summaryEl.value.trim(),
-          tags: getParsedTags(),
-          published_at: getEffectivePublishedAt(),
-          source_typ: state.editorInstance ? state.editorInstance.getValue() : post.source_typ,
-          template_code: null,
-        },
-      });
-      const url = URL.createObjectURL(blob);
-      window.open(url, '_blank', 'noopener');
-      window.setTimeout(() => URL.revokeObjectURL(url), 60000);
-    } catch (err) {
-      toast(`PDF 预览失败：${err.message}`, 'error');
-    } finally {
-      btns.forEach((b) => {
-        b.disabled = false;
-        b.textContent = '预览 PDF';
-      });
-    }
-  }
-
-  // Revisions Modal
-  async function openRevisionsModal() {
-    if (!state.editingPostId || !revisionsDialog) return;
-    if (typeof revisionsDialog.showModal === 'function' && !revisionsDialog.open) {
-      revisionsDialog.showModal();
-    }
-    revisionsBody.innerHTML = '<div class="empty-row" style="grid-column:1 / -1;">正在加载历史版本…</div>';
-    try {
-      const res = await apiFetch(`/api/admin/posts/${encodeURIComponent(state.editingPostId)}/revisions`);
-      const list = Array.isArray(res) ? res : (res?.revisions || []);
-      if (!list.length) {
-        revisionsBody.innerHTML = '<div class="empty-row" style="grid-column:1 / -1;">暂无历史版本快照（编辑并保存正文、标题或摘要后会自动生成快照）。</div>';
-        return;
-      }
-
-      revisionsBody.innerHTML = `
+    `,Z.querySelectorAll(".diag-item.is-clickable").forEach(w=>{let C=()=>{let v=parseInt(w.getAttribute("data-jump-line"),10),F=parseInt(w.getAttribute("data-jump-col"),10)||1;Xe("source"),!Number.isNaN(v)&&a.editorInstance?.jumpTo&&a.editorInstance.jumpTo(v,F)};w.addEventListener("click",C),w.addEventListener("keydown",v=>{(v.key==="Enter"||v.key===" ")&&(v.preventDefault(),C())})})}let Ne=0;async function xe(){let n=++Ne,o=a.editorInstance?a.editorInstance.getValue():e.source_typ;D.textContent="\u7F16\u8BD1\u4E2D\u2026",O&&(O.textContent="\xB7 \u7F16\u8BD1\u4E2D");try{let c=await A("/api/admin/preview",{method:"POST",json:{title:q.value.trim()||"Untitled",summary:$.value.trim(),tags:He(),published_at:De(),source_typ:o,template_code:null}});if(n!==Ne||!P.isConnected)return;typeof c.custom_css=="string"&&Fe(c.custom_css),typeof c.html=="string"&&(P.innerHTML=c.html),$e(c.diagnostics||[],c.ok!==!1),D.textContent=c.ok===!1?"\u6709\u7F16\u8BD1\u9519\u8BEF":"\u5DF2\u66F4\u65B0",O&&(O.textContent=c.ok===!1?"\xB7 \u6709\u9519\u8BEF":"")}catch(c){if(n!==Ne||!P.isConnected)return;D.textContent="\u9884\u89C8\u5931\u8D25",O&&(O.textContent="\xB7 \u5931\u8D25"),$e([{severity:"error",file:"post.typ",line:1,column:1,message:c.message,hints:[]}],!1)}}function he(){a.previewTimer&&window.clearTimeout(a.previewTimer),a.previewTimer=window.setTimeout(xe,300)}let je=!1;async function Re(){if(je)return;let n=q.value.trim();if(!n){E("\u8BF7\u586B\u5199\u6587\u7AE0\u6807\u9898","error"),q.focus();return}let o=B.value.trim()||Me(n);B.value=o;let c=He(),y=H.value==="page"?"page":"post",w={title:n,slug:o,summary:$.value.trim(),source_typ:a.editorInstance?a.editorInstance.getValue():e.source_typ,status:j.value,kind:y,pinned:N.checked,allow_pdf:z.checked,allow_source:G.checked,published_at:De(),tags:c};je=!0,x.disabled=!0,k.textContent="\u4FDD\u5B58\u4E2D\u2026";try{let C;a.editingPostId?C=await A(`/api/admin/posts/${encodeURIComponent(a.editingPostId)}`,{method:"PUT",json:w}):C=await A("/api/admin/posts",{method:"POST",json:w});let v=C?.post||C;if(!a.editingPostId&&v&&v.id){a.editingPostId=v.id;let W=`#/posts/${encodeURIComponent(v.id)}`;window.history.replaceState(null,"",W),a.lastHash=W}a.editingPostId&&(b&&(b.textContent=y==="page"?"\u7F16\u8F91\u72EC\u7ACB\u9875\u9762":"\u7F16\u8F91\u6587\u7AE0"),M&&(M.hidden=!1),g&&(g.hidden=!1),_&&(_.hidden=!1),f&&(f.hidden=!1));let F=v&&typeof v.slug=="string"&&v.slug?v.slug:o;F&&(B.value=F,ge=!0),v&&"published_at"in v&&(e.published_at=v.published_at||null,Y.value=Te(e.published_at),me=!1),Qe(F,j.value,y),a.draftSaveTimer&&(window.clearTimeout(a.draftSaveTimer),a.draftSaveTimer=null),Pe(a.editingPostId);let U=Array.isArray(C?.diagnostics)?C.diagnostics:[],V=C?.compiled_ok!==!1&&!U.some(W=>W.severity==="error");a.dirty=!1,k.textContent=V?`\u5DF2\u4FDD\u5B58\u4E8E ${new Date().toLocaleTimeString()}`:`\u5DF2\u4FDD\u5B58\uFF08\u5B58\u5728\u7F16\u8BD1\u9519\u8BEF\uFF09\xB7 ${new Date().toLocaleTimeString()}`,V?E("\u5DF2\u4FDD\u5B58","success"):E("\u8349\u7A3F\u5DF2\u4FDD\u5B58\uFF08\u5B58\u5728\u7F16\u8BD1\u9519\u8BEF\uFF09","warning",4500),C&&(Array.isArray(C.diagnostics)||C.compiled_ok===!1)&&$e(U,V)}catch(C){k.textContent="\u4FDD\u5B58\u5931\u8D25",E(`\u4FDD\u5B58\u5931\u8D25\uFF1A${C.message}`,"error"),C.data&&Array.isArray(C.data.diagnostics)&&$e(C.data.diagnostics,!1)}finally{je=!1,x.disabled=!1}}function mt(n,o){let c=String(n??"").replace(/\r\n/g,`
+`).split(`
+`),y=String(o??"").replace(/\r\n/g,`
+`).split(`
+`);if(c.length===y.length&&c.every((T,I)=>T===y[I]))return{ops:[],added:0,removed:0,identical:!0};let w=0,C=Math.min(c.length,y.length);for(;w<C&&c[w]===y[w];)w+=1;let v=0;for(;v<C-w&&c[c.length-1-v]===y[y.length-1-v];)v+=1;let F=c.slice(w,c.length-v),U=y.slice(w,y.length-v),V=F.length,W=U.length,te=[];for(let T=0;T<w;T++)te.push({type:"ctx",text:c[T],oldNo:T+1,newNo:T+1});let fe=0,ve=0;if(V*W<=1e6){let T=Array.from({length:V+1},()=>new Uint32Array(W+1));for(let de=V-1;de>=0;de--)for(let ce=W-1;ce>=0;ce--)F[de]===U[ce]?T[de][ce]=T[de+1][ce+1]+1:T[de][ce]=Math.max(T[de+1][ce],T[de][ce+1]);let I=0,Q=0;for(;I<V&&Q<W;)F[I]===U[Q]?(te.push({type:"ctx",text:F[I],oldNo:w+I+1,newNo:w+Q+1}),I+=1,Q+=1):T[I+1][Q]>=T[I][Q+1]?(te.push({type:"del",text:F[I],oldNo:w+I+1,newNo:null}),ve+=1,I+=1):(te.push({type:"add",text:U[Q],oldNo:null,newNo:w+Q+1}),fe+=1,Q+=1);for(;I<V;)te.push({type:"del",text:F[I],oldNo:w+I+1,newNo:null}),ve+=1,I+=1;for(;Q<W;)te.push({type:"add",text:U[Q],oldNo:null,newNo:w+Q+1}),fe+=1,Q+=1}else{for(let T=0;T<V;T++)te.push({type:"del",text:F[T],oldNo:w+T+1,newNo:null}),ve+=1;for(let T=0;T<W;T++)te.push({type:"add",text:U[T],oldNo:null,newNo:w+T+1}),fe+=1}let R=c.length-v,ie=y.length-v;for(let T=0;T<v;T++)te.push({type:"ctx",text:c[R+T],oldNo:R+T+1,newNo:ie+T+1});return{ops:te,added:fe,removed:ve,identical:!1}}async function Ye(){let n=[s.querySelector("#btn-preview-pdf"),s.querySelector("#btn-preview-pdf-mobile")].filter(Boolean);n.forEach(o=>{o.disabled=!0,o.textContent="\u751F\u6210 PDF\u2026"});try{let o=await A("/api/admin/preview/pdf",{method:"POST",responseType:"blob",json:{title:q.value.trim()||"Untitled",summary:$.value.trim(),tags:He(),published_at:De(),source_typ:a.editorInstance?a.editorInstance.getValue():e.source_typ,template_code:null}}),c=URL.createObjectURL(o);window.open(c,"_blank","noopener"),window.setTimeout(()=>URL.revokeObjectURL(c),6e4)}catch(o){E(`PDF \u9884\u89C8\u5931\u8D25\uFF1A${o.message}`,"error")}finally{n.forEach(o=>{o.disabled=!1,o.textContent="\u9884\u89C8 PDF"})}}async function Ze(){if(!(!a.editingPostId||!X)){typeof X.showModal=="function"&&!X.open&&X.showModal(),be.innerHTML='<div class="empty-row" style="grid-column:1 / -1;">\u6B63\u5728\u52A0\u8F7D\u5386\u53F2\u7248\u672C\u2026</div>';try{let n=await A(`/api/admin/posts/${encodeURIComponent(a.editingPostId)}/revisions`),o=Array.isArray(n)?n:n?.revisions||[];if(!o.length){be.innerHTML='<div class="empty-row" style="grid-column:1 / -1;">\u6682\u65E0\u5386\u53F2\u7248\u672C\u5FEB\u7167\uFF08\u7F16\u8F91\u5E76\u4FDD\u5B58\u6B63\u6587\u3001\u6807\u9898\u6216\u6458\u8981\u540E\u4F1A\u81EA\u52A8\u751F\u6210\u5FEB\u7167\uFF09\u3002</div>';return}be.innerHTML=`
         <ul class="revisions-list" id="revisions-list">
-          ${list.map((rev, idx) => `
+          ${o.map((C,v)=>`
             <li>
-              <button type="button" class="revision-item${idx === 0 ? ' is-active' : ''}" data-rev-id="${esc(rev.id)}">
-                <span class="revision-item-title">#${esc(rev.id)} · ${esc(rev.title || '无标题')}</span>
-                <span class="revision-item-meta">${esc(formatDate(rev.created_at))} · ${esc(rev.source_len ?? 0)} 字符</span>
+              <button type="button" class="revision-item${v===0?" is-active":""}" data-rev-id="${i(C.id)}">
+                <span class="revision-item-title">#${i(C.id)} \xB7 ${i(C.title||"\u65E0\u6807\u9898")}</span>
+                <span class="revision-item-meta">${i(J(C.created_at))} \xB7 ${i(C.source_len??0)} \u5B57\u7B26</span>
               </button>
             </li>
-          `).join('')}
+          `).join("")}
         </ul>
         <div class="revision-preview-pane" id="revision-preview-pane">
-          <div class="empty-row">请选择一个历史版本查看内容</div>
+          <div class="empty-row">\u8BF7\u9009\u62E9\u4E00\u4E2A\u5386\u53F2\u7248\u672C\u67E5\u770B\u5185\u5BB9</div>
         </div>
-      `;
-
-      const listEl = revisionsBody.querySelector('#revisions-list');
-      const detailPane = revisionsBody.querySelector('#revision-preview-pane');
-
-      async function loadRevisionDetail(revId) {
-        detailPane.innerHTML = '<div class="empty-row">正在加载版本详情…</div>';
-        try {
-          const rev = await apiFetch(`/api/admin/posts/${encodeURIComponent(state.editingPostId)}/revisions/${encodeURIComponent(revId)}`);
-          const currentSource = state.editorInstance ? state.editorInstance.getValue() : post.source_typ;
-          const diff = computeLineDiff(rev.source_typ || '', currentSource || '');
-          const metaDiffs = [];
-          if ((rev.title || '') !== titleEl.value.trim()) metaDiffs.push('标题已变更');
-          if ((rev.summary || '') !== summaryEl.value.trim()) metaDiffs.push('摘要已变更');
-          if ((rev.status || '') !== statusEl.value) metaDiffs.push(`状态：${rev.status} → ${statusEl.value}`);
-          const defaultMode = diff.identical ? 'source' : 'diff';
-          const diffHtml = diff.identical
-            ? '<div class="diff-empty-notice">此历史版本正文与当前编辑器内容完全一致。</div>'
-            : diff.ops.map((op) => {
-              const cls = op.type === 'add' ? 'diff-add' : (op.type === 'del' ? 'diff-del' : 'diff-ctx');
-              const sign = op.type === 'add' ? '+' : (op.type === 'del' ? '-' : ' ');
-              return `<div class="diff-line ${cls}"><span class="diff-lineno diff-lineno-old">${op.oldNo ?? ''}</span><span class="diff-lineno diff-lineno-new">${op.newNo ?? ''}</span><span class="diff-lineno diff-lineno-single">${op.newNo ?? op.oldNo ?? ''}</span><span class="diff-sign">${sign}</span><span class="diff-text">${esc(op.text)}</span></div>`;
-            }).join('');
-
-          detailPane.innerHTML = `
+      `;let c=be.querySelector("#revisions-list"),y=be.querySelector("#revision-preview-pane");async function w(C){y.innerHTML='<div class="empty-row">\u6B63\u5728\u52A0\u8F7D\u7248\u672C\u8BE6\u60C5\u2026</div>';try{let v=await A(`/api/admin/posts/${encodeURIComponent(a.editingPostId)}/revisions/${encodeURIComponent(C)}`),F=a.editorInstance?a.editorInstance.getValue():e.source_typ,U=mt(v.source_typ||"",F||""),V=[];(v.title||"")!==q.value.trim()&&V.push("\u6807\u9898\u5DF2\u53D8\u66F4"),(v.summary||"")!==$.value.trim()&&V.push("\u6458\u8981\u5DF2\u53D8\u66F4"),(v.status||"")!==j.value&&V.push(`\u72B6\u6001\uFF1A${v.status} \u2192 ${j.value}`);let W=U.identical?"source":"diff",te=U.identical?'<div class="diff-empty-notice">\u6B64\u5386\u53F2\u7248\u672C\u6B63\u6587\u4E0E\u5F53\u524D\u7F16\u8F91\u5668\u5185\u5BB9\u5B8C\u5168\u4E00\u81F4\u3002</div>':U.ops.map(R=>{let ie=R.type==="add"?"diff-add":R.type==="del"?"diff-del":"diff-ctx",T=R.type==="add"?"+":R.type==="del"?"-":" ";return`<div class="diff-line ${ie}"><span class="diff-lineno diff-lineno-old">${R.oldNo??""}</span><span class="diff-lineno diff-lineno-new">${R.newNo??""}</span><span class="diff-lineno diff-lineno-single">${R.newNo??R.oldNo??""}</span><span class="diff-sign">${T}</span><span class="diff-text">${i(R.text)}</span></div>`}).join("");y.innerHTML=`
             <div class="revision-preview-meta">
               <div>
-                <strong>#${esc(rev.id)} · ${esc(rev.title)}</strong>
-                <div class="field-hint">Slug: ${esc(rev.slug)} · 状态: ${esc(rev.status)} · ${esc(formatDate(rev.created_at))}</div>
-                ${rev.summary ? `<div class="field-hint">摘要: ${esc(rev.summary)}</div>` : ''}
-                ${metaDiffs.length ? `<div class="revision-meta-badges">${metaDiffs.map((m) => `<span class="mini-badge mini-badge-page">${esc(m)}</span>`).join('')}</div>` : ''}
+                <strong>#${i(v.id)} \xB7 ${i(v.title)}</strong>
+                <div class="field-hint">Slug: ${i(v.slug)} \xB7 \u72B6\u6001: ${i(v.status)} \xB7 ${i(J(v.created_at))}</div>
+                ${v.summary?`<div class="field-hint">\u6458\u8981: ${i(v.summary)}</div>`:""}
+                ${V.length?`<div class="revision-meta-badges">${V.map(R=>`<span class="mini-badge mini-badge-page">${i(R)}</span>`).join("")}</div>`:""}
               </div>
-              <button type="button" class="btn btn-primary btn-sm" id="btn-restore-revision" data-rev-id="${esc(rev.id)}">恢复此版本</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-restore-revision" data-rev-id="${i(v.id)}">\u6062\u590D\u6B64\u7248\u672C</button>
             </div>
             <div class="revision-toolbar">
-              <div class="revision-mode-tabs" role="tablist" aria-label="历史版本视图">
-                <button type="button" class="revision-mode-tab${defaultMode === 'diff' ? ' is-active' : ''}" data-rev-tab="diff">与当前对比 (Diff)</button>
-                <button type="button" class="revision-mode-tab${defaultMode === 'source' ? ' is-active' : ''}" data-rev-tab="source">完整源码</button>
+              <div class="revision-mode-tabs" role="tablist" aria-label="\u5386\u53F2\u7248\u672C\u89C6\u56FE">
+                <button type="button" class="revision-mode-tab${W==="diff"?" is-active":""}" data-rev-tab="diff">\u4E0E\u5F53\u524D\u5BF9\u6BD4 (Diff)</button>
+                <button type="button" class="revision-mode-tab${W==="source"?" is-active":""}" data-rev-tab="source">\u5B8C\u6574\u6E90\u7801</button>
               </div>
               <div class="diff-stats">
-                <span class="diff-stat-add">+${esc(diff.added)}</span>
-                <span class="diff-stat-del">-${esc(diff.removed)}</span>
-                <span class="field-hint">行</span>
+                <span class="diff-stat-add">+${i(U.added)}</span>
+                <span class="diff-stat-del">-${i(U.removed)}</span>
+                <span class="field-hint">\u884C</span>
               </div>
             </div>
-            <div class="revision-diff-wrap" id="rev-panel-diff"${defaultMode === 'diff' ? '' : ' hidden'}>${diffHtml}</div>
-            <pre class="revision-source-pre" id="rev-panel-source"${defaultMode === 'source' ? '' : ' hidden'}>${esc(rev.source_typ || '')}</pre>
-          `;
-
-          const diffPanel = detailPane.querySelector('#rev-panel-diff');
-          const sourcePanel = detailPane.querySelector('#rev-panel-source');
-          detailPane.querySelectorAll('[data-rev-tab]').forEach((tabBtn) => {
-            tabBtn.addEventListener('click', () => {
-              const mode = tabBtn.getAttribute('data-rev-tab');
-              detailPane.querySelectorAll('[data-rev-tab]').forEach((b) => b.classList.toggle('is-active', b === tabBtn));
-              if (diffPanel) diffPanel.hidden = mode !== 'diff';
-              if (sourcePanel) sourcePanel.hidden = mode !== 'source';
-            });
-          });
-
-          detailPane.querySelector('#btn-restore-revision')?.addEventListener('click', async (e) => {
-            const btn = e.currentTarget;
-            if (!window.confirm(`确定恢复至版本 #${rev.id}？（当前内容会自动保存为一条新的历史快照）`)) return;
-            btn.disabled = true;
-            btn.textContent = '恢复中…';
-            try {
-              const restored = await apiFetch(`/api/admin/posts/${encodeURIComponent(state.editingPostId)}/revisions/${encodeURIComponent(rev.id)}/restore`, {
-                method: 'POST',
-              });
-              const rp = restored?.post || restored;
-              if (rp) {
-                titleEl.value = rp.title ?? titleEl.value;
-                if (rp.slug) {
-                  slugEl.value = rp.slug;
-                  slugTouched = true;
-                }
-                summaryEl.value = rp.summary ?? '';
-                if (rp.status) statusEl.value = rp.status;
-                if (rp.kind) kindEl.value = rp.kind === 'page' ? 'page' : 'post';
-                if (typeof rp.source_typ === 'string' && state.editorInstance) {
-                  state.editorInstance.setValue(rp.source_typ);
-                }
-                if ('published_at' in rp) {
-                  post.published_at = rp.published_at || null;
-                  publishedAtEl.value = toLocalDatetimeInput(post.published_at);
-                  publishedAtTouched = false;
-                }
-                syncPublicViewLink(slugEl.value, statusEl.value, kindEl.value);
-              }
-              if (state.draftSaveTimer) {
-                window.clearTimeout(state.draftSaveTimer);
-                state.draftSaveTimer = null;
-              }
-              clearLocalDraft(state.editingPostId);
-              state.dirty = false;
-              if (saveStateEl) saveStateEl.textContent = `已恢复自版本 #${rev.id}`;
-              if (Array.isArray(restored?.diagnostics)) {
-                renderDiagnostics(restored.diagnostics, restored.ok !== false);
-              }
-              if (revisionsDialog.open) revisionsDialog.close();
-              toast(`已恢复历史版本 #${rev.id}`, 'success');
-              runPreview();
-            } catch (err) {
-              toast(`恢复版本失败：${err.message}`, 'error');
-              btn.disabled = false;
-              btn.textContent = '恢复此版本';
-            }
-          });
-        } catch (err) {
-          detailPane.innerHTML = `<div class="empty-row" style="color:var(--admin-danger);">加载失败：${esc(err.message)}</div>`;
-        }
-      }
-
-      listEl.querySelectorAll('.revision-item').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          listEl.querySelectorAll('.revision-item').forEach((b) => b.classList.remove('is-active'));
-          btn.classList.add('is-active');
-          loadRevisionDetail(btn.getAttribute('data-rev-id'));
-        });
-      });
-
-      loadRevisionDetail(list[0].id);
-    } catch (err) {
-      revisionsBody.innerHTML = `<div class="empty-row" style="grid-column:1 / -1;color:var(--admin-danger);">加载失败：${esc(err.message)}</div>`;
-    }
-  }
-
-  // Private Preview Share Modal
-  async function refreshShareTokens() {
-    if (!state.editingPostId || !shareTokensSlot) return;
-    shareTokensSlot.innerHTML = '<div class="field-hint">正在加载…</div>';
-    try {
-      const res = await apiFetch(`/api/admin/posts/${encodeURIComponent(state.editingPostId)}/preview-token`);
-      const tokens = Array.isArray(res) ? res : (res?.tokens || []);
-      if (!tokens.length) {
-        shareTokensSlot.innerHTML = '<div class="field-hint">当前没有有效的私密预览链接。</div>';
-        return;
-      }
-      shareTokensSlot.innerHTML = `
+            <div class="revision-diff-wrap" id="rev-panel-diff"${W==="diff"?"":" hidden"}>${te}</div>
+            <pre class="revision-source-pre" id="rev-panel-source"${W==="source"?"":" hidden"}>${i(v.source_typ||"")}</pre>
+          `;let fe=y.querySelector("#rev-panel-diff"),ve=y.querySelector("#rev-panel-source");y.querySelectorAll("[data-rev-tab]").forEach(R=>{R.addEventListener("click",()=>{let ie=R.getAttribute("data-rev-tab");y.querySelectorAll("[data-rev-tab]").forEach(T=>T.classList.toggle("is-active",T===R)),fe&&(fe.hidden=ie!=="diff"),ve&&(ve.hidden=ie!=="source")})}),y.querySelector("#btn-restore-revision")?.addEventListener("click",async R=>{let ie=R.currentTarget;if(window.confirm(`\u786E\u5B9A\u6062\u590D\u81F3\u7248\u672C #${v.id}\uFF1F\uFF08\u5F53\u524D\u5185\u5BB9\u4F1A\u81EA\u52A8\u4FDD\u5B58\u4E3A\u4E00\u6761\u65B0\u7684\u5386\u53F2\u5FEB\u7167\uFF09`)){ie.disabled=!0,ie.textContent="\u6062\u590D\u4E2D\u2026";try{let T=await A(`/api/admin/posts/${encodeURIComponent(a.editingPostId)}/revisions/${encodeURIComponent(v.id)}/restore`,{method:"POST"}),I=T?.post||T;I&&(q.value=I.title??q.value,I.slug&&(B.value=I.slug,ge=!0),$.value=I.summary??"",I.status&&(j.value=I.status),I.kind&&(H.value=I.kind==="page"?"page":"post"),typeof I.source_typ=="string"&&a.editorInstance&&a.editorInstance.setValue(I.source_typ),"published_at"in I&&(e.published_at=I.published_at||null,Y.value=Te(e.published_at),me=!1),Qe(B.value,j.value,H.value)),a.draftSaveTimer&&(window.clearTimeout(a.draftSaveTimer),a.draftSaveTimer=null),Pe(a.editingPostId),a.dirty=!1,k&&(k.textContent=`\u5DF2\u6062\u590D\u81EA\u7248\u672C #${v.id}`),Array.isArray(T?.diagnostics)&&$e(T.diagnostics,T.ok!==!1),X.open&&X.close(),E(`\u5DF2\u6062\u590D\u5386\u53F2\u7248\u672C #${v.id}`,"success"),xe()}catch(T){E(`\u6062\u590D\u7248\u672C\u5931\u8D25\uFF1A${T.message}`,"error"),ie.disabled=!1,ie.textContent="\u6062\u590D\u6B64\u7248\u672C"}}})}catch(v){y.innerHTML=`<div class="empty-row" style="color:var(--admin-danger);">\u52A0\u8F7D\u5931\u8D25\uFF1A${i(v.message)}</div>`}}c.querySelectorAll(".revision-item").forEach(C=>{C.addEventListener("click",()=>{c.querySelectorAll(".revision-item").forEach(v=>v.classList.remove("is-active")),C.classList.add("is-active"),w(C.getAttribute("data-rev-id"))})}),w(o[0].id)}catch(n){be.innerHTML=`<div class="empty-row" style="grid-column:1 / -1;color:var(--admin-danger);">\u52A0\u8F7D\u5931\u8D25\uFF1A${i(n.message)}</div>`}}}async function Be(){if(!(!a.editingPostId||!ye)){ye.innerHTML='<div class="field-hint">\u6B63\u5728\u52A0\u8F7D\u2026</div>';try{let n=await A(`/api/admin/posts/${encodeURIComponent(a.editingPostId)}/preview-token`),o=Array.isArray(n)?n:n?.tokens||[];if(!o.length){ye.innerHTML='<div class="field-hint">\u5F53\u524D\u6CA1\u6709\u6709\u6548\u7684\u79C1\u5BC6\u9884\u89C8\u94FE\u63A5\u3002</div>';return}ye.innerHTML=`
         <ul class="share-token-list">
-          ${tokens.map((t) => {
-            const fullUrl = `${window.location.origin}${t.url || `/preview/${t.token}`}`;
-            return `
+          ${o.map(c=>{let y=`${window.location.origin}${c.url||`/preview/${c.token}`}`;return`
               <li class="share-token-item">
                 <div style="min-width:0;flex:1;">
-                  <div class="share-token-url">${esc(fullUrl)}</div>
-                  <div class="share-token-meta">到期：${esc(formatDate(t.expires_at))}</div>
+                  <div class="share-token-url">${i(y)}</div>
+                  <div class="share-token-meta">\u5230\u671F\uFF1A${i(J(c.expires_at))}</div>
                 </div>
-                <button type="button" class="btn btn-sm" data-copy-url="${esc(fullUrl)}">复制链接</button>
+                <button type="button" class="btn btn-sm" data-copy-url="${i(y)}">\u590D\u5236\u94FE\u63A5</button>
               </li>
-            `;
-          }).join('')}
+            `}).join("")}
         </ul>
-      `;
-      shareTokensSlot.querySelectorAll('[data-copy-url]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const ok = await copyTextToClipboard(btn.getAttribute('data-copy-url') || '');
-          toast(ok ? '预览链接已复制' : '复制失败，请手动复制', ok ? 'success' : 'error');
-        });
-      });
-    } catch (err) {
-      shareTokensSlot.innerHTML = `<div style="color:var(--admin-danger);font-size:12.5px;">加载失败：${esc(err.message)}</div>`;
-    }
-  }
-
-  async function openShareModal() {
-    if (!state.editingPostId || !shareDialog) return;
-    if (shareNewSlot) shareNewSlot.innerHTML = '';
-    if (typeof shareDialog.showModal === 'function' && !shareDialog.open) {
-      shareDialog.showModal();
-    }
-    await refreshShareTokens();
-  }
-
-  const closeMoreMenu = () => {
-    if (!moreMenuEl || moreMenuEl.hidden) return;
-    moreMenuEl.hidden = true;
-    moreBtnEl?.setAttribute('aria-expanded', 'false');
-  };
-
-  moreBtnEl?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (!moreMenuEl) return;
-    const willOpen = moreMenuEl.hidden;
-    moreMenuEl.hidden = !willOpen;
-    moreBtnEl.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-  });
-
-  moreMenuEl?.querySelectorAll('.editor-more-item').forEach((item) => {
-    item.addEventListener('click', closeMoreMenu);
-  });
-
-  const onDocClick = (e) => {
-    if (moreWrapEl && !moreWrapEl.contains(e.target)) {
-      closeMoreMenu();
-    }
-  };
-  document.addEventListener('click', onDocClick);
-
-  propsToggleBtnEl?.addEventListener('click', () => {
-    const willOpen = !view.classList.contains('is-props-open');
-    view.classList.toggle('is-props-open', willOpen);
-    propsToggleBtnEl.classList.toggle('is-active', willOpen);
-    propsToggleBtnEl.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-  });
-
-  view.querySelectorAll('[data-editor-tab]').forEach((tabBtn) => {
-    tabBtn.addEventListener('click', () => {
-      const target = tabBtn.getAttribute('data-editor-tab');
-      setEditorMobileTab(target);
-      if (target === 'preview') {
-        runPreview();
-      }
-    });
-  });
-
-  revisionsBtnEl?.addEventListener('click', openRevisionsModal);
-  revisionsBtnMobileEl?.addEventListener('click', openRevisionsModal);
-  view.querySelector('#btn-close-revisions')?.addEventListener('click', () => {
-    if (revisionsDialog?.open) revisionsDialog.close();
-  });
-  revisionsDialog?.addEventListener('click', (e) => {
-    if (e.target === revisionsDialog) revisionsDialog.close();
-  });
-
-  shareBtnEl?.addEventListener('click', openShareModal);
-  shareBtnMobileEl?.addEventListener('click', openShareModal);
-  view.querySelector('#btn-close-share')?.addEventListener('click', () => {
-    if (shareDialog?.open) shareDialog.close();
-  });
-  view.querySelector('#btn-close-share-footer')?.addEventListener('click', () => {
-    if (shareDialog?.open) shareDialog.close();
-  });
-  shareDialog?.addEventListener('click', (e) => {
-    if (e.target === shareDialog) shareDialog.close();
-  });
-
-  view.querySelector('#btn-create-share-token')?.addEventListener('click', async (e) => {
-    if (!state.editingPostId) return;
-    const btn = e.currentTarget;
-    const ttlHours = parseInt(view.querySelector('#share-ttl')?.value || '72', 10) || 72;
-    btn.disabled = true;
-    try {
-      const res = await apiFetch(`/api/admin/posts/${encodeURIComponent(state.editingPostId)}/preview-token`, {
-        method: 'POST',
-        json: { ttl_hours: ttlHours },
-      });
-      const fullUrl = `${window.location.origin}${res.url || `/preview/${res.token}`}`;
-      if (shareNewSlot) {
-        shareNewSlot.innerHTML = `
+      `,ye.querySelectorAll("[data-copy-url]").forEach(c=>{c.addEventListener("click",async()=>{let y=await Ae(c.getAttribute("data-copy-url")||"");E(y?"\u9884\u89C8\u94FE\u63A5\u5DF2\u590D\u5236":"\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u624B\u52A8\u590D\u5236",y?"success":"error")})})}catch(n){ye.innerHTML=`<div style="color:var(--admin-danger);font-size:12.5px;">\u52A0\u8F7D\u5931\u8D25\uFF1A${i(n.message)}</div>`}}}async function et(){!a.editingPostId||!se||(pe&&(pe.innerHTML=""),typeof se.showModal=="function"&&!se.open&&se.showModal(),await Be())}let Ue=()=>{!d||d.hidden||(d.hidden=!0,L?.setAttribute("aria-expanded","false"))};L?.addEventListener("click",n=>{if(n.stopPropagation(),!d)return;let o=d.hidden;d.hidden=!o,L.setAttribute("aria-expanded",o?"true":"false")}),d?.querySelectorAll(".editor-more-item").forEach(n=>{n.addEventListener("click",Ue)});let tt=n=>{p&&!p.contains(n.target)&&Ue()};document.addEventListener("click",tt),u?.addEventListener("click",()=>{let n=!s.classList.contains("is-props-open");s.classList.toggle("is-props-open",n),u.classList.toggle("is-active",n),u.setAttribute("aria-expanded",n?"true":"false")}),s.querySelectorAll("[data-editor-tab]").forEach(n=>{n.addEventListener("click",()=>{let o=n.getAttribute("data-editor-tab");Xe(o),o==="preview"&&xe()})}),M?.addEventListener("click",Ze),g?.addEventListener("click",Ze),s.querySelector("#btn-close-revisions")?.addEventListener("click",()=>{X?.open&&X.close()}),X?.addEventListener("click",n=>{n.target===X&&X.close()}),_?.addEventListener("click",et),f?.addEventListener("click",et),s.querySelector("#btn-close-share")?.addEventListener("click",()=>{se?.open&&se.close()}),s.querySelector("#btn-close-share-footer")?.addEventListener("click",()=>{se?.open&&se.close()}),se?.addEventListener("click",n=>{n.target===se&&se.close()}),s.querySelector("#btn-create-share-token")?.addEventListener("click",async n=>{if(!a.editingPostId)return;let o=n.currentTarget,c=parseInt(s.querySelector("#share-ttl")?.value||"72",10)||72;o.disabled=!0;try{let y=await A(`/api/admin/posts/${encodeURIComponent(a.editingPostId)}/preview-token`,{method:"POST",json:{ttl_hours:c}}),w=`${window.location.origin}${y.url||`/preview/${y.token}`}`;pe&&(pe.innerHTML=`
           <div class="share-highlight-box">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
-              <strong style="font-size:12.5px;color:var(--admin-success);">新预览链接已生成</strong>
-              <button type="button" class="btn btn-sm" id="btn-copy-new-share">复制链接</button>
+              <strong style="font-size:12.5px;color:var(--admin-success);">\u65B0\u9884\u89C8\u94FE\u63A5\u5DF2\u751F\u6210</strong>
+              <button type="button" class="btn btn-sm" id="btn-copy-new-share">\u590D\u5236\u94FE\u63A5</button>
             </div>
-            <div class="share-token-url">${esc(fullUrl)}</div>
-            <div class="share-token-meta">到期：${esc(formatDate(res.expires_at))}</div>
+            <div class="share-token-url">${i(w)}</div>
+            <div class="share-token-meta">\u5230\u671F\uFF1A${i(J(y.expires_at))}</div>
           </div>
-        `;
-        shareNewSlot.querySelector('#btn-copy-new-share')?.addEventListener('click', async () => {
-          const ok = await copyTextToClipboard(fullUrl);
-          toast(ok ? '预览链接已复制' : '复制失败，请手动复制', ok ? 'success' : 'error');
-        });
-      }
-      await copyTextToClipboard(fullUrl);
-      toast('预览链接已生成并复制到剪贴板', 'success');
-      await refreshShareTokens();
-    } catch (err) {
-      toast(`生成失败：${err.message}`, 'error');
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  view.querySelector('#btn-revoke-share-tokens')?.addEventListener('click', async (e) => {
-    if (!state.editingPostId) return;
-    if (!window.confirm('确定撤销此文章的所有私密预览链接？撤销后现有链接将立即失效。')) return;
-    const btn = e.currentTarget;
-    btn.disabled = true;
-    try {
-      const res = await apiFetch(`/api/admin/posts/${encodeURIComponent(state.editingPostId)}/preview-token`, {
-        method: 'DELETE',
-      });
-      if (shareNewSlot) shareNewSlot.innerHTML = '';
-      toast(`已撤销 ${res?.revoked ?? 0} 条预览链接`, 'success');
-      await refreshShareTokens();
-    } catch (err) {
-      toast(`撤销失败：${err.message}`, 'error');
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  saveBtnEl.addEventListener('click', savePost);
-  view.querySelector('#btn-preview-pdf')?.addEventListener('click', previewPdf);
-  view.querySelector('#btn-preview-pdf-mobile')?.addEventListener('click', previewPdf);
-
-  // Quick-insert snippets
-  view.querySelectorAll('[data-insert]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const key = btn.getAttribute('data-insert');
-      const snippet = QUICK_SNIPPETS[key];
-      if (snippet && state.editorInstance) {
-        state.editorInstance.insertAtCursor(snippet);
-      }
-    });
-  });
-
-  // Import local .typ file
-  const typFileInput = view.querySelector('#typ-file-input');
-  view.querySelector('#btn-import-typ')?.addEventListener('click', () => typFileInput?.click());
-  view.querySelector('#btn-import-typ-mobile')?.addEventListener('click', () => typFileInput?.click());
-  typFileInput?.addEventListener('change', async () => {
-    const file = typFileInput.files && typFileInput.files[0];
-    typFileInput.value = '';
-    if (!file) return;
-    if (state.dirty && !window.confirm(`导入「${file.name}」将替换当前编辑器中的源码，是否继续？`)) {
-      return;
-    }
-    try {
-      const text = await file.text();
-      if (state.editorInstance) {
-        state.editorInstance.setValue(text);
-      }
-      if (!titleEl.value.trim()) {
-        const headingMatch = text.match(/^\s*=\s+(.+?)\s*$/m);
-        if (headingMatch && headingMatch[1]) {
-          titleEl.value = headingMatch[1].trim();
-          if (!slugTouched) {
-            slugEl.value = slugify(titleEl.value);
-          }
-        }
-      }
-      markDirty();
-      schedulePreview();
-      toast(`已导入 ${file.name}`, 'success');
-    } catch (err) {
-      toast(`读取文件失败：${err.message}`, 'error');
-    }
-  });
-
-  const fileInput = view.querySelector('#image-file-input');
-  view.querySelector('#btn-upload-image')?.addEventListener('click', () => fileInput?.click());
-  view.querySelector('#btn-upload-image-mobile')?.addEventListener('click', () => fileInput?.click());
-  fileInput?.addEventListener('change', () => {
-    const files = Array.from(fileInput.files || []);
-    if (files.length && state.editorInstance?.uploadFiles) {
-      state.editorInstance.uploadFiles(files);
-    }
-    fileInput.value = '';
-  });
-
-  const onGlobalKey = (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-      e.preventDefault();
-      savePost();
-    } else if (e.key === 'Escape') {
-      closeMoreMenu();
-    }
-  };
-  window.addEventListener('keydown', onGlobalKey);
-  state.keydownCleanup = () => {
-    window.removeEventListener('keydown', onGlobalKey);
-    document.removeEventListener('click', onDocClick);
-  };
-
-  // Initialize editor synchronously (textarea immediately, upgrades to CM6 in background)
-  state.editorInstance = createCodeEditor(sourceHost, {
-    value: post.source_typ,
-    placeholder: '在此输入 Typst 正文…支持直接粘贴截图或拖拽图片上传',
-    onChange: () => {
-      markDirty();
-      schedulePreview();
-    },
-    onSave: savePost,
-    enableUpload: true,
-    onUploadStatus: (msg) => { uploadStatusEl.textContent = msg; },
-    onEngineReady: (kind) => {
-      if (engineLabelEl.isConnected) {
-        engineLabelEl.textContent = kind === 'codemirror6' ? 'CodeMirror 6' : '增强编辑器';
-      }
-    },
-  });
-  engineLabelEl.textContent = state.editorInstance.kind === 'codemirror6' ? 'CodeMirror 6' : '增强编辑器';
-
-  // Check for local unsaved draft recovery
-  try {
-    const rawDraft = localStorage.getItem(getDraftKey(postId));
-    if (rawDraft) {
-      const draft = JSON.parse(rawDraft);
-      const initialPublishedLocal = toLocalDatetimeInput(post.published_at);
-      const differs = draft && typeof draft === 'object' && (
-        (typeof draft.title === 'string' && draft.title !== post.title) ||
-        (typeof draft.slug === 'string' && draft.slug !== post.slug) ||
-        (typeof draft.summary === 'string' && draft.summary !== (post.summary || '')) ||
-        (typeof draft.tags === 'string' && draft.tags !== tagsStr) ||
-        (typeof draft.kind === 'string' && draft.kind !== post.kind) ||
-        (typeof draft.status === 'string' && draft.status !== post.status) ||
-        (typeof draft.pinned === 'boolean' && draft.pinned !== Boolean(post.pinned)) ||
-        (typeof draft.allow_pdf === 'boolean' && draft.allow_pdf !== Boolean(post.allow_pdf)) ||
-        (typeof draft.allow_source === 'boolean' && draft.allow_source !== Boolean(post.allow_source)) ||
-        (typeof draft.published_at_local === 'string' && draft.published_at_local !== initialPublishedLocal) ||
-        (typeof draft.source_typ === 'string' && draft.source_typ !== post.source_typ)
-      );
-      if (differs && draftRecoverySlot) {
-        const timeText = draft.savedAt ? formatDate(draft.savedAt) : '刚刚';
-        draftRecoverySlot.innerHTML = `
+        `,pe.querySelector("#btn-copy-new-share")?.addEventListener("click",async()=>{let C=await Ae(w);E(C?"\u9884\u89C8\u94FE\u63A5\u5DF2\u590D\u5236":"\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u624B\u52A8\u590D\u5236",C?"success":"error")})),await Ae(w),E("\u9884\u89C8\u94FE\u63A5\u5DF2\u751F\u6210\u5E76\u590D\u5236\u5230\u526A\u8D34\u677F","success"),await Be()}catch(y){E(`\u751F\u6210\u5931\u8D25\uFF1A${y.message}`,"error")}finally{o.disabled=!1}}),s.querySelector("#btn-revoke-share-tokens")?.addEventListener("click",async n=>{if(!a.editingPostId||!window.confirm("\u786E\u5B9A\u64A4\u9500\u6B64\u6587\u7AE0\u7684\u6240\u6709\u79C1\u5BC6\u9884\u89C8\u94FE\u63A5\uFF1F\u64A4\u9500\u540E\u73B0\u6709\u94FE\u63A5\u5C06\u7ACB\u5373\u5931\u6548\u3002"))return;let o=n.currentTarget;o.disabled=!0;try{let c=await A(`/api/admin/posts/${encodeURIComponent(a.editingPostId)}/preview-token`,{method:"DELETE"});pe&&(pe.innerHTML=""),E(`\u5DF2\u64A4\u9500 ${c?.revoked??0} \u6761\u9884\u89C8\u94FE\u63A5`,"success"),await Be()}catch(c){E(`\u64A4\u9500\u5931\u8D25\uFF1A${c.message}`,"error")}finally{o.disabled=!1}}),x.addEventListener("click",Re),s.querySelector("#btn-preview-pdf")?.addEventListener("click",Ye),s.querySelector("#btn-preview-pdf-mobile")?.addEventListener("click",Ye),s.querySelectorAll("[data-insert]").forEach(n=>{n.addEventListener("click",()=>{let o=n.getAttribute("data-insert"),c=ht[o];c&&a.editorInstance&&a.editorInstance.insertAtCursor(c)})});let we=s.querySelector("#typ-file-input");s.querySelector("#btn-import-typ")?.addEventListener("click",()=>we?.click()),s.querySelector("#btn-import-typ-mobile")?.addEventListener("click",()=>we?.click()),we?.addEventListener("change",async()=>{let n=we.files&&we.files[0];if(we.value="",!!n&&!(a.dirty&&!window.confirm(`\u5BFC\u5165\u300C${n.name}\u300D\u5C06\u66FF\u6362\u5F53\u524D\u7F16\u8F91\u5668\u4E2D\u7684\u6E90\u7801\uFF0C\u662F\u5426\u7EE7\u7EED\uFF1F`)))try{let o=await n.text();if(a.editorInstance&&a.editorInstance.setValue(o),!q.value.trim()){let c=o.match(/^\s*=\s+(.+?)\s*$/m);c&&c[1]&&(q.value=c[1].trim(),ge||(B.value=Me(q.value)))}re(),he(),E(`\u5DF2\u5BFC\u5165 ${n.name}`,"success")}catch(o){E(`\u8BFB\u53D6\u6587\u4EF6\u5931\u8D25\uFF1A${o.message}`,"error")}});let _e=s.querySelector("#image-file-input");s.querySelector("#btn-upload-image")?.addEventListener("click",()=>_e?.click()),s.querySelector("#btn-upload-image-mobile")?.addEventListener("click",()=>_e?.click()),_e?.addEventListener("change",()=>{let n=Array.from(_e.files||[]);n.length&&a.editorInstance?.uploadFiles&&a.editorInstance.uploadFiles(n),_e.value=""});let st=n=>{(n.ctrlKey||n.metaKey)&&n.key.toLowerCase()==="s"?(n.preventDefault(),Re()):n.key==="Escape"&&Ue()};window.addEventListener("keydown",st),a.keydownCleanup=()=>{window.removeEventListener("keydown",st),document.removeEventListener("click",tt)},a.editorInstance=dt(ue,{value:e.source_typ,placeholder:"\u5728\u6B64\u8F93\u5165 Typst \u6B63\u6587\u2026\u652F\u6301\u76F4\u63A5\u7C98\u8D34\u622A\u56FE\u6216\u62D6\u62FD\u56FE\u7247\u4E0A\u4F20",onChange:()=>{re(),he()},onSave:Re,enableUpload:!0,onUploadStatus:n=>{oe.textContent=n},onEngineReady:n=>{ee.isConnected&&(ee.textContent=n==="codemirror6"?"CodeMirror 6":"\u589E\u5F3A\u7F16\u8F91\u5668")}}),ee.textContent=a.editorInstance.kind==="codemirror6"?"CodeMirror 6":"\u589E\u5F3A\u7F16\u8F91\u5668";try{let n=localStorage.getItem(Ie(t));if(n){let o=JSON.parse(n),c=Te(e.published_at);if(o&&typeof o=="object"&&(typeof o.title=="string"&&o.title!==e.title||typeof o.slug=="string"&&o.slug!==e.slug||typeof o.summary=="string"&&o.summary!==(e.summary||"")||typeof o.tags=="string"&&o.tags!==r||typeof o.kind=="string"&&o.kind!==e.kind||typeof o.status=="string"&&o.status!==e.status||typeof o.pinned=="boolean"&&o.pinned!==!!e.pinned||typeof o.allow_pdf=="boolean"&&o.allow_pdf!==!!e.allow_pdf||typeof o.allow_source=="boolean"&&o.allow_source!==!!e.allow_source||typeof o.published_at_local=="string"&&o.published_at_local!==c||typeof o.source_typ=="string"&&o.source_typ!==e.source_typ)&&m){let w=o.savedAt?J(o.savedAt):"\u521A\u521A";m.innerHTML=`
           <div class="draft-recovery-banner" role="status">
-            <span>检测到本地未保存草稿（${esc(timeText)}），是否恢复？</span>
+            <span>\u68C0\u6D4B\u5230\u672C\u5730\u672A\u4FDD\u5B58\u8349\u7A3F\uFF08${i(w)}\uFF09\uFF0C\u662F\u5426\u6062\u590D\uFF1F</span>
             <div class="draft-recovery-actions">
-              <button type="button" class="btn btn-primary btn-sm" id="btn-restore-local-draft">恢复</button>
-              <button type="button" class="btn btn-sm" id="btn-discard-local-draft">丢弃</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-restore-local-draft">\u6062\u590D</button>
+              <button type="button" class="btn btn-sm" id="btn-discard-local-draft">\u4E22\u5F03</button>
             </div>
           </div>
-        `;
-        draftRecoverySlot.querySelector('#btn-restore-local-draft')?.addEventListener('click', () => {
-          if (typeof draft.title === 'string') titleEl.value = draft.title;
-          if (typeof draft.slug === 'string') {
-            slugEl.value = draft.slug;
-            if (draft.slug) slugTouched = true;
-          }
-          if (typeof draft.summary === 'string') summaryEl.value = draft.summary;
-          if (typeof draft.tags === 'string') tagsEl.value = draft.tags;
-          if (draft.kind === 'page' || draft.kind === 'post') {
-            kindEl.value = draft.kind;
-            if (editorHeadingEl && state.editingPostId) {
-              editorHeadingEl.textContent = draft.kind === 'page' ? '编辑独立页面' : '编辑文章';
-            }
-          }
-          if (draft.status === 'draft' || draft.status === 'published') statusEl.value = draft.status;
-          if (typeof draft.pinned === 'boolean') pinnedEl.checked = draft.pinned;
-          if (typeof draft.allow_pdf === 'boolean') allowPdfEl.checked = draft.allow_pdf;
-          if (typeof draft.allow_source === 'boolean') allowSourceEl.checked = draft.allow_source;
-          if (typeof draft.published_at_local === 'string') {
-            publishedAtEl.value = draft.published_at_local;
-            publishedAtTouched = Boolean(draft.published_at_touched);
-          }
-          if (typeof draft.source_typ === 'string' && state.editorInstance) {
-            state.editorInstance.setValue(draft.source_typ);
-          }
-          draftRecoverySlot.innerHTML = '';
-          markDirty();
-          runPreview();
-          toast('已恢复本地草稿', 'success');
-        });
-        draftRecoverySlot.querySelector('#btn-discard-local-draft')?.addEventListener('click', () => {
-          clearLocalDraft(postId);
-          toast('已丢弃本地草稿', 'info');
-        });
-      }
-    }
-  } catch {}
-
-  // Initial live preview (fires immediately without waiting for CM6 CDN)
-  await runPreview();
-}
-
-// ---------------------------------------------------------------------------
-// Global Template View
-// ---------------------------------------------------------------------------
-
-async function renderTemplateView() {
-  cleanupActiveView();
-  const view = renderShell('template', `
+        `,m.querySelector("#btn-restore-local-draft")?.addEventListener("click",()=>{typeof o.title=="string"&&(q.value=o.title),typeof o.slug=="string"&&(B.value=o.slug,o.slug&&(ge=!0)),typeof o.summary=="string"&&($.value=o.summary),typeof o.tags=="string"&&(K.value=o.tags),(o.kind==="page"||o.kind==="post")&&(H.value=o.kind,b&&a.editingPostId&&(b.textContent=o.kind==="page"?"\u7F16\u8F91\u72EC\u7ACB\u9875\u9762":"\u7F16\u8F91\u6587\u7AE0")),(o.status==="draft"||o.status==="published")&&(j.value=o.status),typeof o.pinned=="boolean"&&(N.checked=o.pinned),typeof o.allow_pdf=="boolean"&&(z.checked=o.allow_pdf),typeof o.allow_source=="boolean"&&(G.checked=o.allow_source),typeof o.published_at_local=="string"&&(Y.value=o.published_at_local,me=!!o.published_at_touched),typeof o.source_typ=="string"&&a.editorInstance&&a.editorInstance.setValue(o.source_typ),m.innerHTML="",re(),xe(),E("\u5DF2\u6062\u590D\u672C\u5730\u8349\u7A3F","success")}),m.querySelector("#btn-discard-local-draft")?.addEventListener("click",()=>{Pe(t),E("\u5DF2\u4E22\u5F03\u672C\u5730\u8349\u7A3F","info")})}}}catch{}await xe()}async function ct(){ne();let t=le("template",`
     <div class="view-header">
       <div>
-        <h1 class="view-title">全局模板与样式</h1>
-        <p class="view-subtitle">编辑全局 Typst 模板与前台自定义 CSS；保存前自动试编译校验。</p>
+        <h1 class="view-title">\u5168\u5C40\u6A21\u677F\u4E0E\u6837\u5F0F</h1>
+        <p class="view-subtitle">\u7F16\u8F91\u5168\u5C40 Typst \u6A21\u677F\u4E0E\u524D\u53F0\u81EA\u5B9A\u4E49 CSS\uFF1B\u4FDD\u5B58\u524D\u81EA\u52A8\u8BD5\u7F16\u8BD1\u6821\u9A8C\u3002</p>
       </div>
     </div>
     <div id="recompile-status-slot"></div>
-    <div id="template-body" class="panel panel-body">正在加载模板…</div>
-  `);
-
-  const statusSlot = view.querySelector('#recompile-status-slot');
-  const bodyEl = view.querySelector('#template-body');
-
-  function renderRecompileBanner(st) {
-    if (!st || (!st.running && !st.in_progress && !(st.failed && st.failed.length) && !(st.errors && st.errors.length))) {
-      statusSlot.innerHTML = '';
-      return;
-    }
-    const done = st.done ?? st.completed ?? 0;
-    const total = st.total ?? 0;
-    const running = Boolean(st.running || st.in_progress);
-    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : (running ? 15 : 100);
-    const failed = st.failed || st.errors || [];
-    statusSlot.innerHTML = `
+    <div id="template-body" class="panel panel-body">\u6B63\u5728\u52A0\u8F7D\u6A21\u677F\u2026</div>
+  `),e=t.querySelector("#recompile-status-slot"),r=t.querySelector("#template-body");function s(u){if(!u||!u.running&&!u.in_progress&&!(u.failed&&u.failed.length)&&!(u.errors&&u.errors.length)){e.innerHTML="";return}let p=u.done??u.completed??0,L=u.total??0,d=!!(u.running||u.in_progress),h=L>0?Math.min(100,Math.round(p/L*100)):d?15:100,x=u.failed||u.errors||[];e.innerHTML=`
       <div class="recompile-banner">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
-          <strong>${running ? '正在批量重编已发布文章…' : '最近一次批量重编已完成'}</strong>
-          <span style="font-variant-numeric:tabular-nums;">${esc(done)} / ${esc(total)}${failed.length ? `（失败 ${failed.length} 篇）` : ''}</span>
+          <strong>${d?"\u6B63\u5728\u6279\u91CF\u91CD\u7F16\u5DF2\u53D1\u5E03\u6587\u7AE0\u2026":"\u6700\u8FD1\u4E00\u6B21\u6279\u91CF\u91CD\u7F16\u5DF2\u5B8C\u6210"}</strong>
+          <span style="font-variant-numeric:tabular-nums;">${i(p)} / ${i(L)}${x.length?`\uFF08\u5931\u8D25 ${x.length} \u7BC7\uFF09`:""}</span>
         </div>
-        ${running ? `<div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>` : ''}
-        ${failed.length ? `
+        ${d?`<div class="progress-bar"><div class="progress-fill" style="width:${h}%"></div></div>`:""}
+        ${x.length?`
           <ul style="margin:8px 0 0;padding-left:18px;color:var(--admin-danger);font-size:12.5px;">
-            ${failed.map((f) => `<li>${esc(typeof f === 'string' ? f : `${f.slug || f.title || f.id}: ${f.error || f.message || ''}`)}</li>`).join('')}
+            ${x.map(k=>`<li>${i(typeof k=="string"?k:`${k.slug||k.title||k.id}: ${k.error||k.message||""}`)}</li>`).join("")}
           </ul>
-        ` : ''}
+        `:""}
       </div>
-    `;
-  }
-
-  async function pollRecompileStatus() {
-    if (!statusSlot.isConnected) return;
-    try {
-      const st = await apiFetch('/api/admin/recompile/status');
-      renderRecompileBanner(st);
-      if (st && (st.running || st.in_progress)) {
-        state.recompileTimer = window.setTimeout(pollRecompileStatus, 1200);
-      }
-    } catch {}
-  }
-
-  async function loadTemplate() {
-    try {
-      const data = await apiFetch('/api/admin/template');
-      const active = data.active || data.current || data;
-      const history = data.history || data.versions || [];
-
-      bodyEl.className = 'template-layout';
-      bodyEl.innerHTML = `
+    `}async function b(){if(e.isConnected)try{let u=await A("/api/admin/recompile/status");s(u),u&&(u.running||u.in_progress)&&(a.recompileTimer=window.setTimeout(b,1200))}catch{}}async function l(){try{let u=await A("/api/admin/template"),p=u.active||u.current||u,L=u.history||u.versions||[];r.className="template-layout",r.innerHTML=`
         <div class="panel panel-body">
           <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;">
             <div>
-              <strong>当前生效版本：<span class="version-num">v${esc(active.version ?? 1)}</span></strong>
-              <span class="field-hint" style="margin-left:10px;">${esc(formatDate(active.created_at))}</span>
+              <strong>\u5F53\u524D\u751F\u6548\u7248\u672C\uFF1A<span class="version-num">v${i(p.version??1)}</span></strong>
+              <span class="field-hint" style="margin-left:10px;">${i(J(p.created_at))}</span>
             </div>
-            <button type="button" class="btn btn-sm" id="btn-load-default-tpl">载入最新默认模板</button>
+            <button type="button" class="btn btn-sm" id="btn-load-default-tpl">\u8F7D\u5165\u6700\u65B0\u9ED8\u8BA4\u6A21\u677F</button>
           </div>
-          <div class="template-mobile-tabs" role="tablist" aria-label="模板编辑切换">
-            <button type="button" class="editor-mobile-tab is-active" data-tpl-tab-btn="typst" role="tab" aria-selected="true">Typst 模板</button>
-            <button type="button" class="editor-mobile-tab" data-tpl-tab-btn="css" role="tab" aria-selected="false">自定义 CSS</button>
+          <div class="template-mobile-tabs" role="tablist" aria-label="\u6A21\u677F\u7F16\u8F91\u5207\u6362">
+            <button type="button" class="editor-mobile-tab is-active" data-tpl-tab-btn="typst" role="tab" aria-selected="true">Typst \u6A21\u677F</button>
+            <button type="button" class="editor-mobile-tab" data-tpl-tab-btn="css" role="tab" aria-selected="false">\u81EA\u5B9A\u4E49 CSS</button>
           </div>
           <div class="template-editors" id="template-editors" data-tpl-tab="typst">
             <div class="field" data-tpl-pane="typst">
-              <label for="tpl-typst-code">全局 Typst 模板 (<code>/template.typ</code>)</label>
+              <label for="tpl-typst-code">\u5168\u5C40 Typst \u6A21\u677F (<code>/template.typ</code>)</label>
               <div class="template-code-box">
-                <textarea class="textarea textarea-mono" id="tpl-typst-code" spellcheck="false">${esc(active.typst_code || '')}</textarea>
+                <textarea class="textarea textarea-mono" id="tpl-typst-code" spellcheck="false">${i(p.typst_code||"")}</textarea>
               </div>
             </div>
             <div class="field" data-tpl-pane="css">
-              <label for="tpl-custom-css">前台自定义 CSS</label>
+              <label for="tpl-custom-css">\u524D\u53F0\u81EA\u5B9A\u4E49 CSS</label>
               <div class="template-code-box">
-                <textarea class="textarea textarea-mono" id="tpl-custom-css" spellcheck="false">${esc(active.custom_css || '')}</textarea>
+                <textarea class="textarea textarea-mono" id="tpl-custom-css" spellcheck="false">${i(p.custom_css||"")}</textarea>
               </div>
             </div>
           </div>
           <div id="tpl-diagnostics"></div>
           <div class="template-controls">
             <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;flex:1;">
-              <input class="input" id="tpl-note" type="text" placeholder="变更备注（例如：调整 PDF 页边距）" style="max-width:300px;">
+              <input class="input" id="tpl-note" type="text" placeholder="\u53D8\u66F4\u5907\u6CE8\uFF08\u4F8B\u5982\uFF1A\u8C03\u6574 PDF \u9875\u8FB9\u8DDD\uFF09" style="max-width:300px;">
               <label class="checkbox-label">
                 <input type="checkbox" id="tpl-recompile" checked>
-                保存后重编全部已发布文章
+                \u4FDD\u5B58\u540E\u91CD\u7F16\u5168\u90E8\u5DF2\u53D1\u5E03\u6587\u7AE0
               </label>
             </div>
-            <button type="button" class="btn btn-primary" id="btn-save-template">校验并保存新版本</button>
+            <button type="button" class="btn btn-primary" id="btn-save-template">\u6821\u9A8C\u5E76\u4FDD\u5B58\u65B0\u7248\u672C</button>
           </div>
         </div>
 
         <aside class="panel">
-          <div class="panel-header">历史版本</div>
+          <div class="panel-header">\u5386\u53F2\u7248\u672C</div>
           <ul class="version-list">
-            ${history.length ? history.map((v) => `
+            ${L.length?L.map(g=>`
               <li class="version-item">
                 <div class="version-item-top">
-                  <span class="version-num">v${esc(v.version)} ${v.is_active ? '<span class="status-badge status-published">当前</span>' : ''}</span>
-                  ${!v.is_active ? `<button class="btn btn-sm" type="button" data-rollback="${esc(v.version)}">回滚</button>` : ''}
+                  <span class="version-num">v${i(g.version)} ${g.is_active?'<span class="status-badge status-published">\u5F53\u524D</span>':""}</span>
+                  ${g.is_active?"":`<button class="btn btn-sm" type="button" data-rollback="${i(g.version)}">\u56DE\u6EDA</button>`}
                 </div>
-                <div class="version-note">${esc(v.note || '无备注')}</div>
-                <div class="version-time">${esc(formatDate(v.created_at))}</div>
+                <div class="version-note">${i(g.note||"\u65E0\u5907\u6CE8")}</div>
+                <div class="version-time">${i(J(g.created_at))}</div>
               </li>
-            `).join('') : '<li class="empty-row">暂无历史记录</li>'}
+            `).join(""):'<li class="empty-row">\u6682\u65E0\u5386\u53F2\u8BB0\u5F55</li>'}
           </ul>
         </aside>
-      `;
-
-      const typstEl = bodyEl.querySelector('#tpl-typst-code');
-      const cssEl = bodyEl.querySelector('#tpl-custom-css');
-      const noteEl = bodyEl.querySelector('#tpl-note');
-      const recompileEl = bodyEl.querySelector('#tpl-recompile');
-      const diagEl = bodyEl.querySelector('#tpl-diagnostics');
-      const tplEditorsEl = bodyEl.querySelector('#template-editors');
-
-      bodyEl.querySelectorAll('[data-tpl-tab-btn]').forEach((tabBtn) => {
-        tabBtn.addEventListener('click', () => {
-          const target = tabBtn.getAttribute('data-tpl-tab-btn');
-          if (tplEditorsEl) tplEditorsEl.dataset.tplTab = target;
-          bodyEl.querySelectorAll('[data-tpl-tab-btn]').forEach((b) => {
-            const activeTab = b === tabBtn;
-            b.classList.toggle('is-active', activeTab);
-            b.setAttribute('aria-selected', activeTab ? 'true' : 'false');
-          });
-        });
-      });
-
-      bodyEl.querySelector('#btn-load-default-tpl')?.addEventListener('click', async (e) => {
-        if (!window.confirm('将用系统内置的最新默认 Typst 模板与自定义 CSS 替换当前编辑框内容（尚未保存，你可以检查后再保存新版本）。是否继续？')) {
-          return;
-        }
-        const btn = e.currentTarget;
-        btn.disabled = true;
-        try {
-          const def = await apiFetch('/api/admin/template/default');
-          if (typeof def?.typst_code === 'string') typstEl.value = def.typst_code;
-          if (typeof def?.custom_css === 'string') cssEl.value = def.custom_css;
-          if (!noteEl.value.trim()) {
-            noteEl.value = '载入最新内置默认模板';
-          }
-          toast('已载入最新默认模板，请检查后点击保存', 'info');
-        } catch (err) {
-          toast(`载入默认模板失败：${err.message}`, 'error');
-        } finally {
-          btn.disabled = false;
-        }
-      });
-
-      // Allow Tab indent inside template textareas
-      [typstEl, cssEl].forEach((ta) => {
-        ta.addEventListener('keydown', (e) => {
-          if (e.key === 'Tab') {
-            e.preventDefault();
-            const start = ta.selectionStart;
-            const end = ta.selectionEnd;
-            ta.value = ta.value.slice(0, start) + '  ' + ta.value.slice(end);
-            ta.selectionStart = ta.selectionEnd = start + 2;
-          }
-        });
-      });
-
-      bodyEl.querySelector('#btn-save-template').addEventListener('click', async () => {
-        const btn = bodyEl.querySelector('#btn-save-template');
-        btn.disabled = true;
-        diagEl.innerHTML = '';
-        try {
-          const res = await apiFetch('/api/admin/template', {
-            method: 'PUT',
-            json: {
-              typst_code: typstEl.value,
-              custom_css: cssEl.value,
-              note: noteEl.value.trim(),
-              recompile_all: recompileEl.checked,
-            },
-          });
-          toast(`模板已保存为 v${res.version}`, 'success');
-          if (res.recompile_started) {
-            pollRecompileStatus();
-          }
-          loadTemplate();
-        } catch (err) {
-          toast(`模板保存失败：${err.message}`, 'error');
-          const diags = err.data?.diagnostics;
-          if (Array.isArray(diags) && diags.length) {
-            diagEl.innerHTML = `
+      `;let d=r.querySelector("#tpl-typst-code"),h=r.querySelector("#tpl-custom-css"),x=r.querySelector("#tpl-note"),k=r.querySelector("#tpl-recompile"),m=r.querySelector("#tpl-diagnostics"),M=r.querySelector("#template-editors");r.querySelectorAll("[data-tpl-tab-btn]").forEach(g=>{g.addEventListener("click",()=>{let _=g.getAttribute("data-tpl-tab-btn");M&&(M.dataset.tplTab=_),r.querySelectorAll("[data-tpl-tab-btn]").forEach(f=>{let S=f===g;f.classList.toggle("is-active",S),f.setAttribute("aria-selected",S?"true":"false")})})}),r.querySelector("#btn-load-default-tpl")?.addEventListener("click",async g=>{if(!window.confirm("\u5C06\u7528\u7CFB\u7EDF\u5185\u7F6E\u7684\u6700\u65B0\u9ED8\u8BA4 Typst \u6A21\u677F\u4E0E\u81EA\u5B9A\u4E49 CSS \u66FF\u6362\u5F53\u524D\u7F16\u8F91\u6846\u5185\u5BB9\uFF08\u5C1A\u672A\u4FDD\u5B58\uFF0C\u4F60\u53EF\u4EE5\u68C0\u67E5\u540E\u518D\u4FDD\u5B58\u65B0\u7248\u672C\uFF09\u3002\u662F\u5426\u7EE7\u7EED\uFF1F"))return;let _=g.currentTarget;_.disabled=!0;try{let f=await A("/api/admin/template/default");typeof f?.typst_code=="string"&&(d.value=f.typst_code),typeof f?.custom_css=="string"&&(h.value=f.custom_css),x.value.trim()||(x.value="\u8F7D\u5165\u6700\u65B0\u5185\u7F6E\u9ED8\u8BA4\u6A21\u677F"),E("\u5DF2\u8F7D\u5165\u6700\u65B0\u9ED8\u8BA4\u6A21\u677F\uFF0C\u8BF7\u68C0\u67E5\u540E\u70B9\u51FB\u4FDD\u5B58","info")}catch(f){E(`\u8F7D\u5165\u9ED8\u8BA4\u6A21\u677F\u5931\u8D25\uFF1A${f.message}`,"error")}finally{_.disabled=!1}}),[d,h].forEach(g=>{g.addEventListener("keydown",_=>{if(_.key==="Tab"){_.preventDefault();let f=g.selectionStart,S=g.selectionEnd;g.value=g.value.slice(0,f)+"  "+g.value.slice(S),g.selectionStart=g.selectionEnd=f+2}})}),r.querySelector("#btn-save-template").addEventListener("click",async()=>{let g=r.querySelector("#btn-save-template");g.disabled=!0,m.innerHTML="";try{let _=await A("/api/admin/template",{method:"PUT",json:{typst_code:d.value,custom_css:h.value,note:x.value.trim(),recompile_all:k.checked}});E(`\u6A21\u677F\u5DF2\u4FDD\u5B58\u4E3A v${_.version}`,"success"),_.recompile_started&&b(),l()}catch(_){E(`\u6A21\u677F\u4FDD\u5B58\u5931\u8D25\uFF1A${_.message}`,"error");let f=_.data?.diagnostics;Array.isArray(f)&&f.length&&(m.innerHTML=`
               <ul class="diag-list" style="margin-top:12px;border:1px solid var(--admin-border);border-radius:6px;overflow:hidden;">
-                ${diags.map((d) => `
+                ${f.map(S=>`
                   <li class="diag-item is-error">
-                    <strong>[${esc(d.severity)}]</strong> ${esc(d.file || 'template.typ')}:${esc(d.line ?? '?')}:${esc(d.column ?? '?')} — ${esc(d.message)}
+                    <strong>[${i(S.severity)}]</strong> ${i(S.file||"template.typ")}:${i(S.line??"?")}:${i(S.column??"?")} \u2014 ${i(S.message)}
                   </li>
-                `).join('')}
+                `).join("")}
               </ul>
-            `;
-          }
-        } finally {
-          btn.disabled = false;
-        }
-      });
-
-      bodyEl.querySelectorAll('[data-rollback]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const ver = btn.getAttribute('data-rollback');
-          if (!window.confirm(`确定回滚至版本 v${ver}？（将基于 v${ver} 生成新的递增版本）`)) return;
-          btn.disabled = true;
-          try {
-            const res = await apiFetch(`/api/admin/template/rollback/${encodeURIComponent(ver)}`, {
-              method: 'POST',
-              json: { recompile_all: recompileEl.checked },
-            });
-            toast(`已回滚并生成新版本 v${res.version ?? ''}`, 'success');
-            if (res.recompile_started) pollRecompileStatus();
-            loadTemplate();
-          } catch (err) {
-            toast(`回滚失败：${err.message}`, 'error');
-            btn.disabled = false;
-          }
-        });
-      });
-
-      pollRecompileStatus();
-    } catch (err) {
-      if (err.message !== 'Unauthorized') {
-        bodyEl.innerHTML = `<div style="color:var(--admin-danger);">加载失败：${esc(err.message)}</div>`;
-      }
-    }
-  }
-
-  await loadTemplate();
-}
-
-// ---------------------------------------------------------------------------
-// Settings View
-// ---------------------------------------------------------------------------
-
-async function renderSettingsView() {
-  cleanupActiveView();
-  const view = renderShell('settings', `
+            `)}finally{g.disabled=!1}}),r.querySelectorAll("[data-rollback]").forEach(g=>{g.addEventListener("click",async()=>{let _=g.getAttribute("data-rollback");if(window.confirm(`\u786E\u5B9A\u56DE\u6EDA\u81F3\u7248\u672C v${_}\uFF1F\uFF08\u5C06\u57FA\u4E8E v${_} \u751F\u6210\u65B0\u7684\u9012\u589E\u7248\u672C\uFF09`)){g.disabled=!0;try{let f=await A(`/api/admin/template/rollback/${encodeURIComponent(_)}`,{method:"POST",json:{recompile_all:k.checked}});E(`\u5DF2\u56DE\u6EDA\u5E76\u751F\u6210\u65B0\u7248\u672C v${f.version??""}`,"success"),f.recompile_started&&b(),l()}catch(f){E(`\u56DE\u6EDA\u5931\u8D25\uFF1A${f.message}`,"error"),g.disabled=!1}}})}),b()}catch(u){u.message!=="Unauthorized"&&(r.innerHTML=`<div style="color:var(--admin-danger);">\u52A0\u8F7D\u5931\u8D25\uFF1A${i(u.message)}</div>`)}}await l()}async function We(){ne();let e=le("settings",`
     <div class="view-header">
       <div>
-        <h1 class="view-title">站点设置</h1>
-        <p class="view-subtitle">配置站点元数据、PDF 图片域名白名单以及 Cloudflare 图床上传适配器。</p>
+        <h1 class="view-title">\u7AD9\u70B9\u8BBE\u7F6E</h1>
+        <p class="view-subtitle">\u914D\u7F6E\u7AD9\u70B9\u5143\u6570\u636E\u3001PDF \u56FE\u7247\u57DF\u540D\u767D\u540D\u5355\u4EE5\u53CA Cloudflare \u56FE\u5E8A\u4E0A\u4F20\u9002\u914D\u5668\u3002</p>
       </div>
     </div>
-    <div id="settings-body" class="panel panel-body">正在加载设置…</div>
-  `);
-
-  const bodyEl = view.querySelector('#settings-body');
-
-  try {
-    const data = await apiFetch('/api/admin/settings');
-    const uploader = data.uploader_config || {};
-    const mode = uploader.mode || 'cloudflare_imgbed';
-    const customHeadersText = uploader.custom_headers
-      ? (typeof uploader.custom_headers === 'string'
-        ? uploader.custom_headers
-        : JSON.stringify(uploader.custom_headers, null, 2))
-      : '{}';
-
-    bodyEl.className = '';
-    bodyEl.innerHTML = `
+    <div id="settings-body" class="panel panel-body">\u6B63\u5728\u52A0\u8F7D\u8BBE\u7F6E\u2026</div>
+  `).querySelector("#settings-body");try{let L=function(){let m={};try{let M=e.querySelector("#u-custom-headers").value.trim();if(m=M?JSON.parse(M):{},!m||typeof m!="object"||Array.isArray(m))throw new Error("not object")}catch{throw new Error("\u81EA\u5B9A\u4E49\u8BF7\u6C42\u5934\u5FC5\u987B\u662F\u5408\u6CD5\u7684 JSON \u5BF9\u8C61")}return{site_title:e.querySelector("#s-site-title").value.trim(),site_subtitle:e.querySelector("#s-site-subtitle").value.trim(),site_url:e.querySelector("#s-site-url").value.trim(),author_name:e.querySelector("#s-author-name").value.trim(),pdf_allowed_image_hosts:e.querySelector("#s-pdf-hosts").value.trim(),giscus_repo:e.querySelector("#s-giscus-repo").value.trim(),giscus_repo_id:e.querySelector("#s-giscus-repo-id").value.trim(),giscus_category:e.querySelector("#s-giscus-category").value.trim(),giscus_category_id:e.querySelector("#s-giscus-category-id").value.trim(),uploader_config:{mode:u.value,base_url:e.querySelector("#u-base-url").value.trim(),upload_path:e.querySelector("#u-upload-path").value.trim(),upload_folder:e.querySelector("#u-upload-folder").value.trim(),upload_channel:e.querySelector("#u-upload-channel").value.trim(),auth_code:e.querySelector("#u-auth-code").value.trim(),api_token:e.querySelector("#u-api-token").value.trim(),custom_endpoint:e.querySelector("#u-custom-endpoint").value.trim(),custom_file_field:e.querySelector("#u-custom-field").value.trim()||"file",custom_response_path:e.querySelector("#u-custom-path").value.trim(),custom_url_prefix:e.querySelector("#u-custom-prefix").value.trim(),custom_headers:m,r2_account_id:e.querySelector("#u-r2-account").value.trim(),r2_bucket:e.querySelector("#u-r2-bucket").value.trim(),r2_access_key_id:e.querySelector("#u-r2-access-key").value.trim(),r2_secret_access_key:e.querySelector("#u-r2-secret-key").value.trim(),r2_public_base_url:e.querySelector("#u-r2-public-url").value.trim(),r2_prefix:e.querySelector("#u-r2-prefix").value.trim()}}},r=await A("/api/admin/settings"),s=r.uploader_config||{},b=s.mode||"cloudflare_imgbed",l=s.custom_headers?typeof s.custom_headers=="string"?s.custom_headers:JSON.stringify(s.custom_headers,null,2):"{}";e.className="",e.innerHTML=`
       <form id="settings-form">
         <section class="panel settings-section">
-          <div class="panel-header">站点基本信息</div>
+          <div class="panel-header">\u7AD9\u70B9\u57FA\u672C\u4FE1\u606F</div>
           <div class="panel-body settings-grid">
             <div class="field">
-              <label for="s-site-title">站点标题</label>
-              <input class="input" id="s-site-title" type="text" value="${esc(data.site_title || 'TyPress')}">
+              <label for="s-site-title">\u7AD9\u70B9\u6807\u9898</label>
+              <input class="input" id="s-site-title" type="text" value="${i(r.site_title||"TyPress")}">
             </div>
             <div class="field">
-              <label for="s-author-name">作者名称</label>
-              <input class="input" id="s-author-name" type="text" value="${esc(data.author_name || '')}">
+              <label for="s-author-name">\u4F5C\u8005\u540D\u79F0</label>
+              <input class="input" id="s-author-name" type="text" value="${i(r.author_name||"")}">
             </div>
             <div class="field span-2">
-              <label for="s-site-subtitle">站点副标题</label>
-              <input class="input" id="s-site-subtitle" type="text" value="${esc(data.site_subtitle || '')}">
+              <label for="s-site-subtitle">\u7AD9\u70B9\u526F\u6807\u9898</label>
+              <input class="input" id="s-site-subtitle" type="text" value="${i(r.site_subtitle||"")}">
             </div>
             <div class="field">
-              <label for="s-site-url">站点 URL（用于 RSS 链接）</label>
-              <input class="input" id="s-site-url" type="url" placeholder="https://blog.example.com" value="${esc(data.site_url || '')}">
+              <label for="s-site-url">\u7AD9\u70B9 URL\uFF08\u7528\u4E8E RSS \u94FE\u63A5\uFF09</label>
+              <input class="input" id="s-site-url" type="url" placeholder="https://blog.example.com" value="${i(r.site_url||"")}">
             </div>
             <div class="field">
-              <label for="s-pdf-hosts">PDF 允许拉取的图片域名白名单（逗号分隔）</label>
-              <input class="input" id="s-pdf-hosts" type="text" placeholder="img.saulchen.com" value="${esc(Array.isArray(data.pdf_allowed_image_hosts) ? data.pdf_allowed_image_hosts.join(', ') : (data.pdf_allowed_image_hosts || 'img.saulchen.com'))}">
+              <label for="s-pdf-hosts">PDF \u5141\u8BB8\u62C9\u53D6\u7684\u56FE\u7247\u57DF\u540D\u767D\u540D\u5355\uFF08\u9017\u53F7\u5206\u9694\uFF09</label>
+              <input class="input" id="s-pdf-hosts" type="text" placeholder="img.saulchen.com" value="${i(Array.isArray(r.pdf_allowed_image_hosts)?r.pdf_allowed_image_hosts.join(", "):r.pdf_allowed_image_hosts||"img.saulchen.com")}">
             </div>
           </div>
         </section>
 
         <section class="panel settings-section">
           <div class="panel-header">
-            <span>图床上传配置</span>
-            <button type="button" class="btn btn-sm" id="btn-test-uploader">测试连通性</button>
+            <span>\u56FE\u5E8A\u4E0A\u4F20\u914D\u7F6E</span>
+            <button type="button" class="btn btn-sm" id="btn-test-uploader">\u6D4B\u8BD5\u8FDE\u901A\u6027</button>
           </div>
           <div class="panel-body">
             <div class="field" style="max-width:320px;margin-bottom:14px;">
-              <label for="u-mode">上传模式</label>
+              <label for="u-mode">\u4E0A\u4F20\u6A21\u5F0F</label>
               <select class="select" id="u-mode">
-                <option value="cloudflare_imgbed"${mode === 'cloudflare_imgbed' ? ' selected' : ''}>Cloudflare ImgBed（默认）</option>
-                <option value="custom_http"${mode === 'custom_http' ? ' selected' : ''}>自定义 HTTP 上传</option>
-                <option value="cloudflare_r2"${mode === 'cloudflare_r2' ? ' selected' : ''}>Cloudflare R2（SigV4 直传）</option>
-                <option value="disabled"${mode === 'disabled' ? ' selected' : ''}>禁用上传（纯外链模式）</option>
+                <option value="cloudflare_imgbed"${b==="cloudflare_imgbed"?" selected":""}>Cloudflare ImgBed\uFF08\u9ED8\u8BA4\uFF09</option>
+                <option value="custom_http"${b==="custom_http"?" selected":""}>\u81EA\u5B9A\u4E49 HTTP \u4E0A\u4F20</option>
+                <option value="cloudflare_r2"${b==="cloudflare_r2"?" selected":""}>Cloudflare R2\uFF08SigV4 \u76F4\u4F20\uFF09</option>
+                <option value="disabled"${b==="disabled"?" selected":""}>\u7981\u7528\u4E0A\u4F20\uFF08\u7EAF\u5916\u94FE\u6A21\u5F0F\uFF09</option>
               </select>
             </div>
 
             <div class="settings-grid mode-panel" data-mode="cloudflare_imgbed">
               <div class="field">
-                <label for="u-base-url">图床 Base URL</label>
-                <input class="input" id="u-base-url" type="url" placeholder="https://img.saulchen.com" value="${esc(uploader.base_url || 'https://img.saulchen.com')}">
+                <label for="u-base-url">\u56FE\u5E8A Base URL</label>
+                <input class="input" id="u-base-url" type="url" placeholder="https://img.saulchen.com" value="${i(s.base_url||"https://img.saulchen.com")}">
               </div>
               <div class="field">
-                <label for="u-upload-path">上传路径</label>
-                <input class="input" id="u-upload-path" type="text" placeholder="/upload" value="${esc(uploader.upload_path || '/upload')}">
+                <label for="u-upload-path">\u4E0A\u4F20\u8DEF\u5F84</label>
+                <input class="input" id="u-upload-path" type="text" placeholder="/upload" value="${i(s.upload_path||"/upload")}">
               </div>
               <div class="field">
-                <label for="u-upload-folder">上传目录 (uploadFolder)</label>
-                <input class="input" id="u-upload-folder" type="text" placeholder="blog" value="${esc(uploader.upload_folder || 'blog')}">
+                <label for="u-upload-folder">\u4E0A\u4F20\u76EE\u5F55 (uploadFolder)</label>
+                <input class="input" id="u-upload-folder" type="text" placeholder="blog" value="${i(s.upload_folder||"blog")}">
               </div>
               <div class="field">
-                <label for="u-upload-channel">上传渠道 (uploadChannel，可选)</label>
-                <input class="input" id="u-upload-channel" type="text" placeholder="cfr2 / telegram" value="${esc(uploader.upload_channel || '')}">
+                <label for="u-upload-channel">\u4E0A\u4F20\u6E20\u9053 (uploadChannel\uFF0C\u53EF\u9009)</label>
+                <input class="input" id="u-upload-channel" type="text" placeholder="cfr2 / telegram" value="${i(s.upload_channel||"")}">
               </div>
               <div class="field">
-                <label for="u-auth-code">Auth Code（留空或保持 ${MASKED_SECRET} 则保留原值）</label>
-                <input class="input" id="u-auth-code" type="password" placeholder="${MASKED_SECRET}" value="${esc(uploader.auth_code || '')}">
+                <label for="u-auth-code">Auth Code\uFF08\u7559\u7A7A\u6216\u4FDD\u6301 ${Ee} \u5219\u4FDD\u7559\u539F\u503C\uFF09</label>
+                <input class="input" id="u-auth-code" type="password" placeholder="${Ee}" value="${i(s.auth_code||"")}">
               </div>
               <div class="field">
-                <label for="u-api-token">API Token（Bearer，可选）</label>
-                <input class="input" id="u-api-token" type="password" placeholder="${MASKED_SECRET}" value="${esc(uploader.api_token || '')}">
+                <label for="u-api-token">API Token\uFF08Bearer\uFF0C\u53EF\u9009\uFF09</label>
+                <input class="input" id="u-api-token" type="password" placeholder="${Ee}" value="${i(s.api_token||"")}">
               </div>
             </div>
 
             <div class="settings-grid mode-panel" data-mode="custom_http">
               <div class="field span-2">
-                <label for="u-custom-endpoint">上传 Endpoint URL</label>
-                <input class="input" id="u-custom-endpoint" type="url" placeholder="https://example.com/upload" value="${esc(uploader.custom_endpoint || '')}">
+                <label for="u-custom-endpoint">\u4E0A\u4F20 Endpoint URL</label>
+                <input class="input" id="u-custom-endpoint" type="url" placeholder="https://example.com/upload" value="${i(s.custom_endpoint||"")}">
               </div>
               <div class="field">
-                <label for="u-custom-field">文件字段名</label>
-                <input class="input" id="u-custom-field" type="text" placeholder="file" value="${esc(uploader.custom_file_field || 'file')}">
+                <label for="u-custom-field">\u6587\u4EF6\u5B57\u6BB5\u540D</label>
+                <input class="input" id="u-custom-field" type="text" placeholder="file" value="${i(s.custom_file_field||"file")}">
               </div>
               <div class="field">
-                <label for="u-custom-path">JSON 路径提取器</label>
-                <input class="input" id="u-custom-path" type="text" placeholder="0.src 或 data.url" value="${esc(uploader.custom_response_path || '0.src')}">
+                <label for="u-custom-path">JSON \u8DEF\u5F84\u63D0\u53D6\u5668</label>
+                <input class="input" id="u-custom-path" type="text" placeholder="0.src \u6216 data.url" value="${i(s.custom_response_path||"0.src")}">
               </div>
               <div class="field span-2">
-                <label for="u-custom-prefix">URL 前缀（返回相对路径时拼接）</label>
-                <input class="input" id="u-custom-prefix" type="text" placeholder="https://img.example.com" value="${esc(uploader.custom_url_prefix || '')}">
+                <label for="u-custom-prefix">URL \u524D\u7F00\uFF08\u8FD4\u56DE\u76F8\u5BF9\u8DEF\u5F84\u65F6\u62FC\u63A5\uFF09</label>
+                <input class="input" id="u-custom-prefix" type="text" placeholder="https://img.example.com" value="${i(s.custom_url_prefix||"")}">
               </div>
               <div class="field span-2">
-                <label for="u-custom-headers">自定义请求头 JSON</label>
-                <textarea class="textarea textarea-mono" id="u-custom-headers" rows="3">${esc(customHeadersText)}</textarea>
+                <label for="u-custom-headers">\u81EA\u5B9A\u4E49\u8BF7\u6C42\u5934 JSON</label>
+                <textarea class="textarea textarea-mono" id="u-custom-headers" rows="3">${i(l)}</textarea>
               </div>
             </div>
 
             <div class="settings-grid mode-panel" data-mode="cloudflare_r2">
               <div class="field">
                 <label for="u-r2-account">Account ID</label>
-                <input class="input" id="u-r2-account" type="text" value="${esc(uploader.r2_account_id || '')}">
+                <input class="input" id="u-r2-account" type="text" value="${i(s.r2_account_id||"")}">
               </div>
               <div class="field">
-                <label for="u-r2-bucket">Bucket 名称</label>
-                <input class="input" id="u-r2-bucket" type="text" value="${esc(uploader.r2_bucket || '')}">
+                <label for="u-r2-bucket">Bucket \u540D\u79F0</label>
+                <input class="input" id="u-r2-bucket" type="text" value="${i(s.r2_bucket||"")}">
               </div>
               <div class="field">
                 <label for="u-r2-access-key">Access Key ID</label>
-                <input class="input" id="u-r2-access-key" type="text" value="${esc(uploader.r2_access_key_id || '')}">
+                <input class="input" id="u-r2-access-key" type="text" value="${i(s.r2_access_key_id||"")}">
               </div>
               <div class="field">
                 <label for="u-r2-secret-key">Secret Access Key</label>
-                <input class="input" id="u-r2-secret-key" type="password" placeholder="${MASKED_SECRET}" value="${esc(uploader.r2_secret_access_key || '')}">
+                <input class="input" id="u-r2-secret-key" type="password" placeholder="${Ee}" value="${i(s.r2_secret_access_key||"")}">
               </div>
               <div class="field">
-                <label for="u-r2-public-url">公开访问 Base URL</label>
-                <input class="input" id="u-r2-public-url" type="url" placeholder="https://img.saulchen.com" value="${esc(uploader.r2_public_base_url || '')}">
+                <label for="u-r2-public-url">\u516C\u5F00\u8BBF\u95EE Base URL</label>
+                <input class="input" id="u-r2-public-url" type="url" placeholder="https://img.saulchen.com" value="${i(s.r2_public_base_url||"")}">
               </div>
               <div class="field">
-                <label for="u-r2-prefix">对象键前缀</label>
-                <input class="input" id="u-r2-prefix" type="text" placeholder="blog" value="${esc(uploader.r2_prefix || 'blog')}">
+                <label for="u-r2-prefix">\u5BF9\u8C61\u952E\u524D\u7F00</label>
+                <input class="input" id="u-r2-prefix" type="text" placeholder="blog" value="${i(s.r2_prefix||"blog")}">
               </div>
             </div>
 
             <div class="mode-panel field-hint" data-mode="disabled">
-              已禁用后台图片上传，你仍可在 Typst 文章中手动使用 <code>#pic("https://...")</code> 插入外部图片链接。
+              \u5DF2\u7981\u7528\u540E\u53F0\u56FE\u7247\u4E0A\u4F20\uFF0C\u4F60\u4ECD\u53EF\u5728 Typst \u6587\u7AE0\u4E2D\u624B\u52A8\u4F7F\u7528 <code>#pic("https://...")</code> \u63D2\u5165\u5916\u90E8\u56FE\u7247\u94FE\u63A5\u3002
             </div>
 
             <div id="test-uploader-result"></div>
@@ -2765,32 +723,32 @@ async function renderSettingsView() {
         </section>
 
         <section class="panel settings-section">
-          <div class="panel-header">Giscus 评论配置（可选）</div>
+          <div class="panel-header">Giscus \u8BC4\u8BBA\u914D\u7F6E\uFF08\u53EF\u9009\uFF09</div>
           <div class="panel-body">
-            <p class="field-hint" style="margin:0 0 14px;">填写 GitHub Discussions 的 Giscus 参数后，公开文章底部将显示评论区并自动同步深浅主题；留空则关闭评论。</p>
+            <p class="field-hint" style="margin:0 0 14px;">\u586B\u5199 GitHub Discussions \u7684 Giscus \u53C2\u6570\u540E\uFF0C\u516C\u5F00\u6587\u7AE0\u5E95\u90E8\u5C06\u663E\u793A\u8BC4\u8BBA\u533A\u5E76\u81EA\u52A8\u540C\u6B65\u6DF1\u6D45\u4E3B\u9898\uFF1B\u7559\u7A7A\u5219\u5173\u95ED\u8BC4\u8BBA\u3002</p>
             <div class="settings-grid">
               <div class="field">
-                <label for="s-giscus-repo">仓库 (repo)</label>
-                <input class="input" id="s-giscus-repo" type="text" placeholder="owner/repo" value="${esc(data.giscus_repo || '')}">
+                <label for="s-giscus-repo">\u4ED3\u5E93 (repo)</label>
+                <input class="input" id="s-giscus-repo" type="text" placeholder="owner/repo" value="${i(r.giscus_repo||"")}">
               </div>
               <div class="field">
-                <label for="s-giscus-repo-id">仓库 ID (repo-id)</label>
-                <input class="input" id="s-giscus-repo-id" type="text" placeholder="R_kgDO..." value="${esc(data.giscus_repo_id || '')}">
+                <label for="s-giscus-repo-id">\u4ED3\u5E93 ID (repo-id)</label>
+                <input class="input" id="s-giscus-repo-id" type="text" placeholder="R_kgDO..." value="${i(r.giscus_repo_id||"")}">
               </div>
               <div class="field">
-                <label for="s-giscus-category">分类名称 (category)</label>
-                <input class="input" id="s-giscus-category" type="text" placeholder="Announcements" value="${esc(data.giscus_category || '')}">
+                <label for="s-giscus-category">\u5206\u7C7B\u540D\u79F0 (category)</label>
+                <input class="input" id="s-giscus-category" type="text" placeholder="Announcements" value="${i(r.giscus_category||"")}">
               </div>
               <div class="field">
-                <label for="s-giscus-category-id">分类 ID (category-id)</label>
-                <input class="input" id="s-giscus-category-id" type="text" placeholder="DIC_kwDO..." value="${esc(data.giscus_category_id || '')}">
+                <label for="s-giscus-category-id">\u5206\u7C7B ID (category-id)</label>
+                <input class="input" id="s-giscus-category-id" type="text" placeholder="DIC_kwDO..." value="${i(r.giscus_category_id||"")}">
               </div>
             </div>
           </div>
         </section>
 
         <div style="display:flex;justify-content:flex-end;gap:10px;">
-          <button type="submit" class="btn btn-primary" id="btn-save-settings">保存设置</button>
+          <button type="submit" class="btn btn-primary" id="btn-save-settings">\u4FDD\u5B58\u8BBE\u7F6E</button>
         </div>
       </form>
 
@@ -2799,310 +757,60 @@ async function renderSettingsView() {
       <div id="account-security-section">
         <section class="panel settings-section">
           <div class="panel-header">
-            <span>账号安全与会话管理</span>
-            <button type="button" class="btn btn-sm btn-danger" id="btn-revoke-other-sessions" disabled>下线其他设备</button>
+            <span>\u8D26\u53F7\u5B89\u5168\u4E0E\u4F1A\u8BDD\u7BA1\u7406</span>
+            <button type="button" class="btn btn-sm btn-danger" id="btn-revoke-other-sessions" disabled>\u4E0B\u7EBF\u5176\u4ED6\u8BBE\u5907</button>
           </div>
           <div class="panel-body">
-            <div style="font-size:12.5px;font-weight:600;color:var(--admin-text-secondary);margin-bottom:8px;">当前活跃会话</div>
-            <div id="sessions-list-slot" class="field-hint">正在加载会话列表…</div>
+            <div style="font-size:12.5px;font-weight:600;color:var(--admin-text-secondary);margin-bottom:8px;">\u5F53\u524D\u6D3B\u8DC3\u4F1A\u8BDD</div>
+            <div id="sessions-list-slot" class="field-hint">\u6B63\u5728\u52A0\u8F7D\u4F1A\u8BDD\u5217\u8868\u2026</div>
           </div>
         </section>
 
         <section class="panel settings-section">
-          <div class="panel-header">修改管理员密码</div>
+          <div class="panel-header">\u4FEE\u6539\u7BA1\u7406\u5458\u5BC6\u7801</div>
           <div class="panel-body" id="password-section-slot">
-            <div class="field-hint">正在检测账号配置…</div>
+            <div class="field-hint">\u6B63\u5728\u68C0\u6D4B\u8D26\u53F7\u914D\u7F6E\u2026</div>
           </div>
         </section>
       </div>
-    `;
-
-    const modeSelect = bodyEl.querySelector('#u-mode');
-    const syncModePanels = () => {
-      const m = modeSelect.value;
-      bodyEl.querySelectorAll('.mode-panel').forEach((panel) => {
-        panel.style.display = panel.getAttribute('data-mode') === m ? '' : 'none';
-      });
-    };
-    modeSelect.addEventListener('change', syncModePanels);
-    syncModePanels();
-
-    function collectSettingsPayload() {
-      let customHeaders = {};
-      try {
-        const raw = bodyEl.querySelector('#u-custom-headers').value.trim();
-        customHeaders = raw ? JSON.parse(raw) : {};
-        if (!customHeaders || typeof customHeaders !== 'object' || Array.isArray(customHeaders)) {
-          throw new Error('not object');
-        }
-      } catch {
-        throw new Error('自定义请求头必须是合法的 JSON 对象');
-      }
-      return {
-        site_title: bodyEl.querySelector('#s-site-title').value.trim(),
-        site_subtitle: bodyEl.querySelector('#s-site-subtitle').value.trim(),
-        site_url: bodyEl.querySelector('#s-site-url').value.trim(),
-        author_name: bodyEl.querySelector('#s-author-name').value.trim(),
-        pdf_allowed_image_hosts: bodyEl.querySelector('#s-pdf-hosts').value.trim(),
-        giscus_repo: bodyEl.querySelector('#s-giscus-repo').value.trim(),
-        giscus_repo_id: bodyEl.querySelector('#s-giscus-repo-id').value.trim(),
-        giscus_category: bodyEl.querySelector('#s-giscus-category').value.trim(),
-        giscus_category_id: bodyEl.querySelector('#s-giscus-category-id').value.trim(),
-        uploader_config: {
-          mode: modeSelect.value,
-          base_url: bodyEl.querySelector('#u-base-url').value.trim(),
-          upload_path: bodyEl.querySelector('#u-upload-path').value.trim(),
-          upload_folder: bodyEl.querySelector('#u-upload-folder').value.trim(),
-          upload_channel: bodyEl.querySelector('#u-upload-channel').value.trim(),
-          auth_code: bodyEl.querySelector('#u-auth-code').value.trim(),
-          api_token: bodyEl.querySelector('#u-api-token').value.trim(),
-          custom_endpoint: bodyEl.querySelector('#u-custom-endpoint').value.trim(),
-          custom_file_field: bodyEl.querySelector('#u-custom-field').value.trim() || 'file',
-          custom_response_path: bodyEl.querySelector('#u-custom-path').value.trim(),
-          custom_url_prefix: bodyEl.querySelector('#u-custom-prefix').value.trim(),
-          custom_headers: customHeaders,
-          r2_account_id: bodyEl.querySelector('#u-r2-account').value.trim(),
-          r2_bucket: bodyEl.querySelector('#u-r2-bucket').value.trim(),
-          r2_access_key_id: bodyEl.querySelector('#u-r2-access-key').value.trim(),
-          r2_secret_access_key: bodyEl.querySelector('#u-r2-secret-key').value.trim(),
-          r2_public_base_url: bodyEl.querySelector('#u-r2-public-url').value.trim(),
-          r2_prefix: bodyEl.querySelector('#u-r2-prefix').value.trim(),
-        },
-      };
-    }
-
-    bodyEl.querySelector('#btn-test-uploader').addEventListener('click', async () => {
-      const btn = bodyEl.querySelector('#btn-test-uploader');
-      const resEl = bodyEl.querySelector('#test-uploader-result');
-      btn.disabled = true;
-      btn.textContent = '检测中…';
-      resEl.innerHTML = '';
-      try {
-        const { uploader_config } = collectSettingsPayload();
-        const res = await apiFetch('/api/admin/settings/test-uploader', {
-          method: 'POST',
-          json: { uploader_config },
-        });
-        resEl.innerHTML = `<div class="test-result ${res.ok ? 'is-ok' : 'is-fail'}">${esc(res.message || (res.ok ? '连通性正常' : '连接失败'))}${res.status ? ` (HTTP ${esc(res.status)})` : ''}</div>`;
-      } catch (err) {
-        resEl.innerHTML = `<div class="test-result is-fail">测试失败：${esc(err.message)}</div>`;
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '测试连通性';
-      }
-    });
-
-    bodyEl.querySelector('#settings-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const saveBtn = bodyEl.querySelector('#btn-save-settings');
-      saveBtn.disabled = true;
-      try {
-        const payload = collectSettingsPayload();
-        await apiFetch('/api/admin/settings', {
-          method: 'PUT',
-          json: payload,
-        });
-        toast('设置已保存', 'success');
-        renderSettingsView();
-      } catch (err) {
-        toast(`保存失败：${err.message}`, 'error');
-        saveBtn.disabled = false;
-      }
-    });
-
-    // Independent Account Security & Sessions Loader
-    const sessionsSlot = bodyEl.querySelector('#sessions-list-slot');
-    const passwordSlot = bodyEl.querySelector('#password-section-slot');
-    const revokeOthersBtn = bodyEl.querySelector('#btn-revoke-other-sessions');
-
-    async function loadAccountSecurity() {
-      if (!sessionsSlot || !passwordSlot) return;
-      try {
-        const sec = await apiFetch('/api/admin/account/sessions');
-        const sessions = Array.isArray(sec?.sessions) ? sec.sessions : [];
-        const otherCount = sessions.filter((s) => !s.is_current).length;
-        if (revokeOthersBtn) revokeOthersBtn.disabled = otherCount === 0;
-
-        if (!sessions.length) {
-          sessionsSlot.innerHTML = '<div class="field-hint">暂无活跃会话记录。</div>';
-        } else {
-          sessionsSlot.innerHTML = `
+    `;let u=e.querySelector("#u-mode"),p=()=>{let m=u.value;e.querySelectorAll(".mode-panel").forEach(M=>{M.style.display=M.getAttribute("data-mode")===m?"":"none"})};u.addEventListener("change",p),p(),e.querySelector("#btn-test-uploader").addEventListener("click",async()=>{let m=e.querySelector("#btn-test-uploader"),M=e.querySelector("#test-uploader-result");m.disabled=!0,m.textContent="\u68C0\u6D4B\u4E2D\u2026",M.innerHTML="";try{let{uploader_config:g}=L(),_=await A("/api/admin/settings/test-uploader",{method:"POST",json:{uploader_config:g}});M.innerHTML=`<div class="test-result ${_.ok?"is-ok":"is-fail"}">${i(_.message||(_.ok?"\u8FDE\u901A\u6027\u6B63\u5E38":"\u8FDE\u63A5\u5931\u8D25"))}${_.status?` (HTTP ${i(_.status)})`:""}</div>`}catch(g){M.innerHTML=`<div class="test-result is-fail">\u6D4B\u8BD5\u5931\u8D25\uFF1A${i(g.message)}</div>`}finally{m.disabled=!1,m.textContent="\u6D4B\u8BD5\u8FDE\u901A\u6027"}}),e.querySelector("#settings-form").addEventListener("submit",async m=>{m.preventDefault();let M=e.querySelector("#btn-save-settings");M.disabled=!0;try{let g=L();await A("/api/admin/settings",{method:"PUT",json:g}),E("\u8BBE\u7F6E\u5DF2\u4FDD\u5B58","success"),We()}catch(g){E(`\u4FDD\u5B58\u5931\u8D25\uFF1A${g.message}`,"error"),M.disabled=!1}});let d=e.querySelector("#sessions-list-slot"),h=e.querySelector("#password-section-slot"),x=e.querySelector("#btn-revoke-other-sessions");async function k(){if(!(!d||!h))try{let m=await A("/api/admin/account/sessions"),M=Array.isArray(m?.sessions)?m.sessions:[],g=M.filter(_=>!_.is_current).length;if(x&&(x.disabled=g===0),M.length?d.innerHTML=`
             <ul class="session-list">
-              ${sessions.map((s) => `
+              ${M.map(_=>`
                 <li class="session-item">
                   <div class="session-item-main">
-                    <code>${esc(s.id_prefix || 'session')}…</code>
-                    ${s.is_current ? '<span class="status-badge status-published">当前设备</span>' : '<span class="mini-badge mini-badge-page">其他设备</span>'}
+                    <code>${i(_.id_prefix||"session")}\u2026</code>
+                    ${_.is_current?'<span class="status-badge status-published">\u5F53\u524D\u8BBE\u5907</span>':'<span class="mini-badge mini-badge-page">\u5176\u4ED6\u8BBE\u5907</span>'}
                   </div>
                   <div class="session-item-meta">
-                    登录：${esc(formatDate(s.created_at))} · 过期：${esc(formatDate(s.expires_at))}
+                    \u767B\u5F55\uFF1A${i(J(_.created_at))} \xB7 \u8FC7\u671F\uFF1A${i(J(_.expires_at))}
                   </div>
                 </li>
-              `).join('')}
+              `).join("")}
             </ul>
-          `;
-        }
-
-        if (sec?.password_managed_by_env) {
-          passwordSlot.innerHTML = `
+          `:d.innerHTML='<div class="field-hint">\u6682\u65E0\u6D3B\u8DC3\u4F1A\u8BDD\u8BB0\u5F55\u3002</div>',m?.password_managed_by_env)h.innerHTML=`
             <div class="info-banner">
-              当前管理员密码由环境变量（<code>ADMIN_PASSWORD</code> 或 <code>ADMIN_PASSWORD_HASH</code>）接管，无法在网页后台直接修改。如需更换密码，请更新服务器环境变量并重启 TyPress 服务。
+              \u5F53\u524D\u7BA1\u7406\u5458\u5BC6\u7801\u7531\u73AF\u5883\u53D8\u91CF\uFF08<code>ADMIN_PASSWORD</code> \u6216 <code>ADMIN_PASSWORD_HASH</code>\uFF09\u63A5\u7BA1\uFF0C\u65E0\u6CD5\u5728\u7F51\u9875\u540E\u53F0\u76F4\u63A5\u4FEE\u6539\u3002\u5982\u9700\u66F4\u6362\u5BC6\u7801\uFF0C\u8BF7\u66F4\u65B0\u670D\u52A1\u5668\u73AF\u5883\u53D8\u91CF\u5E76\u91CD\u542F TyPress \u670D\u52A1\u3002
             </div>
-          `;
-        } else {
-          passwordSlot.innerHTML = `
+          `;else{h.innerHTML=`
             <form id="password-change-form" class="settings-grid">
               <div class="field span-2" style="max-width:380px;">
-                <label for="pw-current">当前密码</label>
+                <label for="pw-current">\u5F53\u524D\u5BC6\u7801</label>
                 <input class="input" id="pw-current" type="password" autocomplete="current-password" required>
               </div>
               <div class="field">
-                <label for="pw-new">新密码（至少 8 位）</label>
+                <label for="pw-new">\u65B0\u5BC6\u7801\uFF08\u81F3\u5C11 8 \u4F4D\uFF09</label>
                 <input class="input" id="pw-new" type="password" autocomplete="new-password" minlength="8" required>
               </div>
               <div class="field">
-                <label for="pw-confirm">确认新密码</label>
+                <label for="pw-confirm">\u786E\u8BA4\u65B0\u5BC6\u7801</label>
                 <input class="input" id="pw-confirm" type="password" autocomplete="new-password" minlength="8" required>
               </div>
               <div class="span-2" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
                 <label class="checkbox-label">
                   <input type="checkbox" id="pw-revoke-others" checked>
-                  修改密码后同时下线其他设备
+                  \u4FEE\u6539\u5BC6\u7801\u540E\u540C\u65F6\u4E0B\u7EBF\u5176\u4ED6\u8BBE\u5907
                 </label>
-                <button type="submit" class="btn btn-primary" id="btn-change-password">修改密码</button>
+                <button type="submit" class="btn btn-primary" id="btn-change-password">\u4FEE\u6539\u5BC6\u7801</button>
               </div>
             </form>
-          `;
-
-          const pwForm = passwordSlot.querySelector('#password-change-form');
-          pwForm?.addEventListener('submit', async (e) => {
-            e.preventDefault();
-            const currentPassword = passwordSlot.querySelector('#pw-current').value;
-            const newPassword = passwordSlot.querySelector('#pw-new').value;
-            const confirmPassword = passwordSlot.querySelector('#pw-confirm').value;
-            const revokeOtherSessions = passwordSlot.querySelector('#pw-revoke-others').checked;
-            if (newPassword.length < 8) {
-              toast('新密码长度至少为 8 位', 'error');
-              return;
-            }
-            if (newPassword !== confirmPassword) {
-              toast('两次输入的新密码不一致', 'error');
-              return;
-            }
-            const btn = passwordSlot.querySelector('#btn-change-password');
-            btn.disabled = true;
-            btn.textContent = '提交中…';
-            try {
-              await apiFetch('/api/admin/account/password', {
-                method: 'PUT',
-                json: {
-                  current_password: currentPassword,
-                  new_password: newPassword,
-                  revoke_other_sessions: revokeOtherSessions,
-                },
-              });
-              pwForm.reset();
-              passwordSlot.querySelector('#pw-revoke-others').checked = true;
-              toast('管理员密码已更新', 'success');
-              loadAccountSecurity();
-            } catch (err) {
-              toast(`修改密码失败：${err.message}`, 'error');
-            } finally {
-              btn.disabled = false;
-              btn.textContent = '修改密码';
-            }
-          });
-        }
-      } catch (err) {
-        if (err.message !== 'Unauthorized') {
-          sessionsSlot.innerHTML = `<div style="color:var(--admin-danger);">加载会话信息失败：${esc(err.message)}</div>`;
-          passwordSlot.innerHTML = `<div style="color:var(--admin-danger);">无法检测密码配置：${esc(err.message)}</div>`;
-        }
-      }
-    }
-
-    revokeOthersBtn?.addEventListener('click', async () => {
-      if (!window.confirm('确定下线除当前设备外的所有其他登录会话？')) return;
-      revokeOthersBtn.disabled = true;
-      try {
-        const res = await apiFetch('/api/admin/account/sessions/others', { method: 'DELETE' });
-        toast(`已下线 ${res?.revoked ?? 0} 个其他设备会话`, 'success');
-        await loadAccountSecurity();
-      } catch (err) {
-        toast(`操作失败：${err.message}`, 'error');
-        revokeOthersBtn.disabled = false;
-      }
-    });
-
-    await loadAccountSecurity();
-  } catch (err) {
-    if (err.message !== 'Unauthorized') {
-      bodyEl.innerHTML = `<div style="color:var(--admin-danger);">加载设置失败：${esc(err.message)}</div>`;
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Router & Bootstrap
-// ---------------------------------------------------------------------------
-
-async function handleRoute() {
-  if (!state.user) {
-    renderLogin();
-    return;
-  }
-  const hash = window.location.hash || '#/posts';
-  state.lastHash = hash;
-  if (hash === '#/posts/new') {
-    await renderEditorView(null);
-    return;
-  }
-  const postMatch = hash.match(/^#\/posts\/([^/]+)$/);
-  if (postMatch) {
-    await renderEditorView(decodeURIComponent(postMatch[1]));
-    return;
-  }
-  if (hash === '#/template') {
-    await renderTemplateView();
-    return;
-  }
-  if (hash === '#/settings') {
-    await renderSettingsView();
-    return;
-  }
-  await renderPostsView();
-}
-
-async function bootstrap() {
-  window.addEventListener('beforeunload', (e) => {
-    if (!state.dirty) return;
-    e.preventDefault();
-    e.returnValue = '';
-  });
-
-  window.addEventListener('hashchange', () => {
-    const nextHash = window.location.hash || '#/posts';
-    if (nextHash === state.lastHash) return;
-    if (state.dirty) {
-      const leave = window.confirm('当前有未保存的更改，确定要离开吗？');
-      if (!leave) {
-        window.history.replaceState(null, '', state.lastHash);
-        return;
-      }
-      state.dirty = false;
-    }
-    state.lastHash = nextHash;
-    handleRoute();
-  });
-  try {
-    const me = await apiFetch('/api/auth/me');
-    if (me && me.authenticated !== false && me.username) {
-      state.user = { username: me.username };
-      await handleRoute();
-      return;
-    }
-  } catch {}
-  renderLogin();
-}
-
-bootstrap();
+          `;let _=h.querySelector("#password-change-form");_?.addEventListener("submit",async f=>{f.preventDefault();let S=h.querySelector("#pw-current").value,q=h.querySelector("#pw-new").value,B=h.querySelector("#pw-confirm").value,K=h.querySelector("#pw-revoke-others").checked;if(q.length<8){E("\u65B0\u5BC6\u7801\u957F\u5EA6\u81F3\u5C11\u4E3A 8 \u4F4D","error");return}if(q!==B){E("\u4E24\u6B21\u8F93\u5165\u7684\u65B0\u5BC6\u7801\u4E0D\u4E00\u81F4","error");return}let H=h.querySelector("#btn-change-password");H.disabled=!0,H.textContent="\u63D0\u4EA4\u4E2D\u2026";try{await A("/api/admin/account/password",{method:"PUT",json:{current_password:S,new_password:q,revoke_other_sessions:K}}),_.reset(),h.querySelector("#pw-revoke-others").checked=!0,E("\u7BA1\u7406\u5458\u5BC6\u7801\u5DF2\u66F4\u65B0","success"),k()}catch(j){E(`\u4FEE\u6539\u5BC6\u7801\u5931\u8D25\uFF1A${j.message}`,"error")}finally{H.disabled=!1,H.textContent="\u4FEE\u6539\u5BC6\u7801"}})}}catch(m){m.message!=="Unauthorized"&&(d.innerHTML=`<div style="color:var(--admin-danger);">\u52A0\u8F7D\u4F1A\u8BDD\u4FE1\u606F\u5931\u8D25\uFF1A${i(m.message)}</div>`,h.innerHTML=`<div style="color:var(--admin-danger);">\u65E0\u6CD5\u68C0\u6D4B\u5BC6\u7801\u914D\u7F6E\uFF1A${i(m.message)}</div>`)}}x?.addEventListener("click",async()=>{if(window.confirm("\u786E\u5B9A\u4E0B\u7EBF\u9664\u5F53\u524D\u8BBE\u5907\u5916\u7684\u6240\u6709\u5176\u4ED6\u767B\u5F55\u4F1A\u8BDD\uFF1F")){x.disabled=!0;try{let m=await A("/api/admin/account/sessions/others",{method:"DELETE"});E(`\u5DF2\u4E0B\u7EBF ${m?.revoked??0} \u4E2A\u5176\u4ED6\u8BBE\u5907\u4F1A\u8BDD`,"success"),await k()}catch(m){E(`\u64CD\u4F5C\u5931\u8D25\uFF1A${m.message}`,"error"),x.disabled=!1}}}),await k()}catch(r){r.message!=="Unauthorized"&&(e.innerHTML=`<div style="color:var(--admin-danger);">\u52A0\u8F7D\u8BBE\u7F6E\u5931\u8D25\uFF1A${i(r.message)}</div>`)}}async function Ge(){if(!a.user){Le();return}let t=window.location.hash||"#/posts";if(a.lastHash=t,t==="#/posts/new"){await ze(null);return}let e=t.match(/^#\/posts\/([^/]+)$/);if(e){await ze(decodeURIComponent(e[1]));return}if(t==="#/template"){await ct();return}if(t==="#/settings"){await We();return}await lt()}ae.onRoute=Ge;ae.onLogin=Le;async function wt(){window.addEventListener("beforeunload",t=>{a.dirty&&(t.preventDefault(),t.returnValue="")}),window.addEventListener("hashchange",()=>{let t=window.location.hash||"#/posts";if(t!==a.lastHash){if(a.dirty){if(!window.confirm("\u5F53\u524D\u6709\u672A\u4FDD\u5B58\u7684\u66F4\u6539\uFF0C\u786E\u5B9A\u8981\u79BB\u5F00\u5417\uFF1F")){window.history.replaceState(null,"",a.lastHash);return}a.dirty=!1}a.lastHash=t,Ge()}});try{let t=await A("/api/auth/me");if(t&&t.authenticated!==!1&&t.username){a.user={username:t.username},a.csrfToken=t.csrf_token||null,await Ge();return}}catch{}Le()}wt();

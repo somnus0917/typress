@@ -1,15 +1,17 @@
 pub mod auth;
+pub mod cache;
 pub mod config;
 pub mod db;
 pub mod routes;
 pub mod typst_engine;
 pub mod uploader;
 
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use axum::Router;
 use axum::extract::Request;
 use axum::http::header::{
     CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
@@ -17,7 +19,6 @@ use axum::http::header::{
 use axum::http::{HeaderName, HeaderValue};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::Router;
 use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,7 @@ pub struct SiteChromeCache {
     pub nav_pages: Vec<NavPage>,
     pub cached_at: Instant,
     pub next_page_publish_at: Option<DateTime<Utc>>,
+    pub next_scheduled_publish_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone)]
@@ -71,6 +73,7 @@ pub struct AppState {
     pub admin_password_hash: Arc<RwLock<String>>,
     pub recompile_status: Arc<RwLock<RecompileStatus>>,
     pub site_cache: Arc<RwLock<Option<SiteChromeCache>>>,
+    pub page_cache: Arc<RwLock<cache::PageCache>>,
     pub login_limiter: Arc<Mutex<auth::LoginRateLimiter>>,
     pub recompile_generation: Arc<AtomicU64>,
     pub asset_version: Arc<String>,
@@ -79,10 +82,11 @@ pub struct AppState {
 impl AppState {
     pub fn invalidate_site_cache(&self) {
         *self.site_cache.write() = None;
+        self.page_cache.write().clear();
     }
 }
 
-const ADMIN_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'";
+const ADMIN_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'";
 const PUBLIC_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' https://giscus.app; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data: blob:; font-src 'self' data:; connect-src 'self'; frame-src https://giscus.app; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'";
 const PERMISSIONS_POLICY_VALUE: &str = "camera=(), microphone=(), geolocation=(), payment=()";
 
@@ -107,7 +111,11 @@ async fn security_headers(req: Request, next: Next) -> Response {
     let is_html = headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.trim_start().to_ascii_lowercase().starts_with("text/html"));
+        .is_some_and(|ct| {
+            ct.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("text/html")
+        });
     if is_html {
         let csp = if is_admin { ADMIN_CSP } else { PUBLIC_CSP };
         headers
@@ -148,7 +156,7 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<AppState> {
     let upload_http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(45))
         .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent("TyPress/0.1")
+        .user_agent(concat!("TyPress/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("failed to build upload HTTP client")?;
 
@@ -249,6 +257,7 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<AppState> {
         admin_password_hash: Arc::new(RwLock::new(admin_password_hash)),
         recompile_status: Arc::new(RwLock::new(RecompileStatus::default())),
         site_cache: Arc::new(RwLock::new(None)),
+        page_cache: Arc::new(RwLock::new(cache::PageCache::default())),
         login_limiter: Arc::new(Mutex::new(auth::LoginRateLimiter::new())),
         recompile_generation: Arc::new(AtomicU64::new(0)),
         asset_version,

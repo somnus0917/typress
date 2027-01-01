@@ -80,6 +80,9 @@ pub struct TypstEngine {
     pdf_inflight: Arc<parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
 }
 
+/// Maximum wait time to acquire a Typst compilation worker permit before failing gracefully.
+const COMPILE_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl TypstEngine {
     /// Initialize the embedded Typst engine once at startup.
     ///
@@ -91,10 +94,12 @@ impl TypstEngine {
         packages_dir: PathBuf,
         max_concurrent_compiles: usize,
     ) -> anyhow::Result<Self> {
-        fs::create_dir_all(&pdf_cache_dir)
-            .with_context(|| format!("failed to create pdf cache dir {}", pdf_cache_dir.display()))?;
-        fs::create_dir_all(&img_cache_dir)
-            .with_context(|| format!("failed to create img cache dir {}", img_cache_dir.display()))?;
+        fs::create_dir_all(&pdf_cache_dir).with_context(|| {
+            format!("failed to create pdf cache dir {}", pdf_cache_dir.display())
+        })?;
+        fs::create_dir_all(&img_cache_dir).with_context(|| {
+            format!("failed to create img cache dir {}", img_cache_dir.display())
+        })?;
         fs::create_dir_all(&packages_dir)
             .with_context(|| format!("failed to create packages dir {}", packages_dir.display()))?;
 
@@ -146,11 +151,7 @@ impl TypstEngine {
 
     /// Compile Typst source + global template into post-processed HTML fragment + TOC.
     /// Never performs network access; `#pic(...)` renders directly as native `<img>`.
-    pub async fn compile_html(
-        &self,
-        source_typ: &str,
-        template_code: &str,
-    ) -> HtmlCompileOutput {
+    pub async fn compile_html(&self, source_typ: &str, template_code: &str) -> HtmlCompileOutput {
         self.compile_html_with_meta(source_typ, template_code, &DocMeta::default())
             .await
     }
@@ -163,17 +164,30 @@ impl TypstEngine {
         template_code: &str,
         meta: &DocMeta,
     ) -> HtmlCompileOutput {
-        let _permit = match self.compile_semaphore.acquire().await {
-            Ok(p) => p,
-            Err(_) => {
-                return HtmlCompileOutput {
-                    ok: false,
-                    html: String::new(),
-                    toc: Vec::new(),
-                    diagnostics: vec![internal_error_diag("compile semaphore closed")],
-                };
-            }
-        };
+        let _permit =
+            match tokio::time::timeout(COMPILE_ACQUIRE_TIMEOUT, self.compile_semaphore.acquire())
+                .await
+            {
+                Ok(Ok(p)) => p,
+                Ok(Err(_)) => {
+                    return HtmlCompileOutput {
+                        ok: false,
+                        html: String::new(),
+                        toc: Vec::new(),
+                        diagnostics: vec![internal_error_diag("compile semaphore closed")],
+                    };
+                }
+                Err(_) => {
+                    return HtmlCompileOutput {
+                        ok: false,
+                        html: String::new(),
+                        toc: Vec::new(),
+                        diagnostics: vec![internal_error_diag(
+                            "compile queue timed out waiting for available worker",
+                        )],
+                    };
+                }
+            };
 
         let library = Arc::clone(&self.library);
         let font_store = Arc::clone(&self.font_store);
@@ -216,8 +230,13 @@ impl TypstEngine {
         template_code: &str,
         allowed_hosts: &[String],
     ) -> PdfCompileOutput {
-        self.compile_pdf_with_meta(source_typ, template_code, allowed_hosts, &DocMeta::default())
-            .await
+        self.compile_pdf_with_meta(
+            source_typ,
+            template_code,
+            allowed_hosts,
+            &DocMeta::default(),
+        )
+        .await
     }
 
     /// Compile Typst source + global template + article metadata into a PDF document.
@@ -235,16 +254,28 @@ impl TypstEngine {
             remote_images::fetch_remote_images(source_typ, allowed_hosts, &self.img_cache_dir)
                 .await;
 
-        let _permit = match self.compile_semaphore.acquire().await {
-            Ok(p) => p,
-            Err(_) => {
-                return PdfCompileOutput {
-                    ok: false,
-                    pdf: Vec::new(),
-                    diagnostics: vec![internal_error_diag("compile semaphore closed")],
-                };
-            }
-        };
+        let _permit =
+            match tokio::time::timeout(COMPILE_ACQUIRE_TIMEOUT, self.compile_semaphore.acquire())
+                .await
+            {
+                Ok(Ok(p)) => p,
+                Ok(Err(_)) => {
+                    return PdfCompileOutput {
+                        ok: false,
+                        pdf: Vec::new(),
+                        diagnostics: vec![internal_error_diag("compile semaphore closed")],
+                    };
+                }
+                Err(_) => {
+                    return PdfCompileOutput {
+                        ok: false,
+                        pdf: Vec::new(),
+                        diagnostics: vec![internal_error_diag(
+                            "compile queue timed out waiting for available worker",
+                        )],
+                    };
+                }
+            };
 
         let library = Arc::clone(&self.library);
         let font_store = Arc::clone(&self.font_store);
@@ -401,14 +432,15 @@ impl TypstEngine {
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if name.ends_with(".pdf") && !name.contains(".tmp.") {
-                if let Err(err) = fs::remove_file(&path) {
-                    tracing::warn!(
-                        error = %err,
-                        path = %path.display(),
-                        "failed to remove stale PDF cache file"
-                    );
-                }
+            if name.ends_with(".pdf")
+                && !name.contains(".tmp.")
+                && let Err(err) = fs::remove_file(&path)
+            {
+                tracing::warn!(
+                    error = %err,
+                    path = %path.display(),
+                    "failed to remove stale PDF cache file"
+                );
             }
         }
     }
@@ -430,19 +462,18 @@ impl TypstEngine {
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if let Some(rest) = name.strip_prefix(&prefix) {
-                if let Some(hash_part) = rest.strip_suffix(".pdf") {
-                    // Ensure we only remove `{slug}-{sha256}.pdf` and not `{slug}-other-{sha256}.pdf`.
-                    if hash_part.len() == 64 && hash_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        if let Err(err) = fs::remove_file(&path) {
-                            tracing::warn!(
-                                error = %err,
-                                path = %path.display(),
-                                "failed to remove stale PDF cache file"
-                            );
-                        }
-                    }
-                }
+            if let Some(rest) = name.strip_prefix(&prefix)
+                && let Some(hash_part) = rest.strip_suffix(".pdf")
+                // Ensure we only remove `{slug}-{sha256}.pdf` and not `{slug}-other-{sha256}.pdf`.
+                && hash_part.len() == 64
+                && hash_part.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Err(err) = fs::remove_file(&path)
+            {
+                tracing::warn!(
+                    error = %err,
+                    path = %path.display(),
+                    "failed to remove stale PDF cache file"
+                );
             }
         }
     }
@@ -703,22 +734,22 @@ fn resolve_diag_span(
     let file_id = span.id()?;
     let file_name = display_file_name(world, file_id);
 
-    let (line, column) = if let (Ok(source), Some(range)) = (world.source(file_id), world.range(span))
-    {
-        if let Some((zero_line, zero_col)) = source.lines().byte_to_line_column(range.start) {
-            let raw_line = zero_line + 1;
-            let adjusted_line = if file_id == world.main_id() {
-                raw_line.saturating_sub(MAIN_HEADER_LINES).max(1)
+    let (line, column) =
+        if let (Ok(source), Some(range)) = (world.source(file_id), world.range(span)) {
+            if let Some((zero_line, zero_col)) = source.lines().byte_to_line_column(range.start) {
+                let raw_line = zero_line + 1;
+                let adjusted_line = if file_id == world.main_id() {
+                    raw_line.saturating_sub(MAIN_HEADER_LINES).max(1)
+                } else {
+                    raw_line
+                };
+                (Some(adjusted_line), Some(zero_col + 1))
             } else {
-                raw_line
-            };
-            (Some(adjusted_line), Some(zero_col + 1))
+                (None, None)
+            }
         } else {
             (None, None)
-        }
-    } else {
-        (None, None)
-    };
+        };
 
     Some((file_name, line, column))
 }
@@ -913,7 +944,10 @@ Hello world with $a^2 + b^2 = c^2$.
             .expect("compile cached pdf");
         assert!(pdf1.starts_with(b"%PDF-"));
 
-        let cached_file = dir.path().join("pdf").join(format!("hello-world-{hash}.pdf"));
+        let cached_file = dir
+            .path()
+            .join("pdf")
+            .join(format!("hello-world-{hash}.pdf"));
         assert!(cached_file.is_file());
 
         // Also create an unrelated slug sharing prefix to verify safe invalidation.
@@ -955,7 +989,10 @@ Hello world with $a^2 + b^2 = c^2$.
         let engine = test_engine();
         let src = r#"#read("/etc/passwd")"#;
         let out = engine.compile_html(src, DEFAULT_TEMPLATE).await;
-        assert!(!out.ok, "reading host filesystem must fail inside BlogWorld sandbox");
+        assert!(
+            !out.ok,
+            "reading host filesystem must fail inside BlogWorld sandbox"
+        );
     }
 
     #[tokio::test]
@@ -1059,13 +1096,18 @@ Hello world with $a^2 + b^2 = c^2$.
             slug: "meta-demo".to_string(),
             tags: vec!["rust".to_string(), "typst".to_string()],
         };
-        let src = "= Introduction\n\nBody paragraph with $E = m c^2$.\n\n```rust\nfn main() {}\n```\n";
+        let src =
+            "= Introduction\n\nBody paragraph with $E = m c^2$.\n\n```rust\nfn main() {}\n```\n";
 
         // HTML mode: 0 warnings and no duplicated PDF title header.
         let html_out = engine
             .compile_html_with_meta(src, DEFAULT_TEMPLATE, &meta)
             .await;
-        assert!(html_out.ok, "HTML compile failed: {:?}", html_out.diagnostics);
+        assert!(
+            html_out.ok,
+            "HTML compile failed: {:?}",
+            html_out.diagnostics
+        );
         assert!(
             html_out.diagnostics.is_empty(),
             "expected zero warnings in HTML mode with DocMeta, got: {:?}",
@@ -1106,7 +1148,10 @@ Hello world with $a^2 + b^2 = c^2$.
         let mut updated_meta = meta.clone();
         updated_meta.tags.push("pdf".to_string());
         let hash2 = TypstEngine::compute_pdf_cache_hash(src, 1, &updated_meta);
-        assert_ne!(hash1, hash2, "changing DocMeta tags must change PDF cache hash");
+        assert_ne!(
+            hash1, hash2,
+            "changing DocMeta tags must change PDF cache hash"
+        );
 
         let cached_pdf = engine
             .get_or_compile_cached_pdf_with_meta(
@@ -1219,7 +1264,10 @@ Hello world with $a^2 + b^2 = c^2$.
             .path()
             .join("pdf")
             .join(format!("singleflight-post-{hash}.pdf"));
-        assert!(cached_file.is_file(), "cached PDF file should exist on disk");
+        assert!(
+            cached_file.is_file(),
+            "cached PDF file should exist on disk"
+        );
     }
 
     #[test]
@@ -1251,6 +1299,9 @@ Hello world with $a^2 + b^2 = c^2$.
         // invalidate_all_pdf_cache removes remaining `.pdf` files while leaving `.tmp.` alone.
         engine.invalidate_all_pdf_cache();
         assert!(!p2.exists(), "invalidate_all_pdf_cache should remove b.pdf");
-        assert!(tmp.exists(), "invalidate_all_pdf_cache must leave .tmp. files");
+        assert!(
+            tmp.exists(),
+            "invalidate_all_pdf_cache must leave .tmp. files"
+        );
     }
 }

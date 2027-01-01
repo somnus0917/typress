@@ -204,7 +204,9 @@ impl World for BlogWorld {
         if matches!(id.root(), VirtualRoot::Package(_)) {
             return self.read_package_source(id);
         }
-        Err(FileError::NotFound(PathBuf::from(id.vpath().get_with_slash())))
+        Err(FileError::NotFound(PathBuf::from(
+            id.vpath().get_with_slash(),
+        )))
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
@@ -242,6 +244,10 @@ impl World for BlogWorld {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "only called with validated static virtual paths"
+)]
 fn project_file_id(vpath: &str) -> FileId {
     RootedPath::new(
         VirtualRoot::Project,

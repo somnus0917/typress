@@ -1,14 +1,15 @@
 [package]
 name = "typress"
-version = "0.1.0"
-edition = "2021"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.92"
 description = "Self-hosted dynamic blog and personal publishing service powered by Rust and embedded Typst 0.15.1"
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["trace", "compression-gzip", "limit"] }
+tower-http = { version = "0.6", features = ["trace", "compression-gzip", "compression-br", "compression-zstd", "limit"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate"] }
 askama = "0.13"
 rust-embed = "8"
@@ -44,7 +45,12 @@ parking_lot = "0.12"
 tempfile = "3"
 http-body-util = "0.1"
 
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+
 [profile.release]
+# Keep default panic = "unwind" so Tokio spawn_blocking isolates Typst compiler panics instead of aborting the server.
 lto = "thin"
 codegen-units = 1
 strip = true

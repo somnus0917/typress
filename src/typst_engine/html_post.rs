@@ -63,33 +63,33 @@ pub fn wrap_block_math(html: &str) -> String {
             continue;
         }
 
-        if math_block_div_depth > 0 {
-            if let Some(close_end) = parse_close_tag_at(html, lt, "div") {
-                math_block_div_depth -= 1;
-                out.push_str(&html[lt..close_end]);
-                pos = close_end;
-                continue;
-            }
+        if math_block_div_depth > 0
+            && let Some(close_end) = parse_close_tag_at(html, lt, "div")
+        {
+            math_block_div_depth -= 1;
+            out.push_str(&html[lt..close_end]);
+            pos = close_end;
+            continue;
         }
 
         // Match <math ...>...</math>.
         if let Some((attrs_start, open_end)) = parse_open_tag_at(html, lt, "math") {
             let attrs = &html[attrs_start..open_end - 1];
             let is_self_closing = attrs.trim_end().ends_with('/');
-            if !is_self_closing {
-                if let Some(close_end) = find_matching_close_tag(html, open_end, "math") {
-                    let is_block = extract_attr(attrs, "display")
-                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("block"));
-                    if is_block && math_block_div_depth == 0 {
-                        out.push_str(r#"<div class="typ-math-block">"#);
-                        out.push_str(&html[lt..close_end]);
-                        out.push_str("</div>");
-                    } else {
-                        out.push_str(&html[lt..close_end]);
-                    }
-                    pos = close_end;
-                    continue;
+            if !is_self_closing
+                && let Some(close_end) = find_matching_close_tag(html, open_end, "math")
+            {
+                let is_block = extract_attr(attrs, "display")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("block"));
+                if is_block && math_block_div_depth == 0 {
+                    out.push_str(r#"<div class="typ-math-block">"#);
+                    out.push_str(&html[lt..close_end]);
+                    out.push_str("</div>");
+                } else {
+                    out.push_str(&html[lt..close_end]);
                 }
+                pos = close_end;
+                continue;
             }
         }
 
@@ -306,10 +306,10 @@ fn find_open_tag(slice: &str, tag: &str) -> Option<(usize, usize)> {
             && bytes[after_lt..after_lt + tag_len].eq_ignore_ascii_case(tag_bytes)
         {
             let boundary = bytes[after_lt + tag_len];
-            if boundary == b'>' || boundary.is_ascii_whitespace() || boundary == b'/' {
-                if let Some(gt_rel) = find_tag_end(&slice[lt..]) {
-                    return Some((lt, lt + gt_rel + 1));
-                }
+            if (boundary == b'>' || boundary.is_ascii_whitespace() || boundary == b'/')
+                && let Some(gt_rel) = find_tag_end(&slice[lt..])
+            {
+                return Some((lt, lt + gt_rel + 1));
             }
         }
         pos = lt + 1;
@@ -865,7 +865,10 @@ mod tests {
 
         // Already-wrapped block math must NOT be double-wrapped.
         assert!(!processed.contains(r#"<div class="typ-math-block"><div class="typ-math-block">"#));
-        assert_eq!(processed.matches(r#"<div class="typ-math-block">"#).count(), 3);
+        assert_eq!(
+            processed.matches(r#"<div class="typ-math-block">"#).count(),
+            3
+        );
 
         // Idempotent when called again.
         assert_eq!(wrap_block_math(&processed), processed);
