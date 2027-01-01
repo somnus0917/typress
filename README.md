@@ -64,6 +64,20 @@ docker compose up -d --build
 
 All runtime data (SQLite DB, PDF cache, image cache, Typst packages cache) is stored in `./data` mounted to `/data`. The Docker `HEALTHCHECK` runs `/usr/local/bin/typress --healthcheck` directly (no `curl` required in the runtime image).
 
+### Prebuilt GHCR Image & Fast Deploy
+
+Pushing to `main` (or a `v*` tag) triggers [`.github/workflows/docker.yml`](.github/workflows/docker.yml), which builds a `linux/amd64` image and publishes it to `ghcr.io/somnus0917/typress` (`latest`, `sha-<short>`, and semver tags).
+
+On low-RAM VPS hosts (e.g., `volc-cloud`), install `scripts/deploy-volc.sh` as `/root/typress/deploy.sh` and deploy in seconds via the NJU GHCR mirror (`ghcr.nju.edu.cn`, falling back to `ghcr.io`):
+
+```bash
+# Deploy latest (or pass a specific tag such as sha-b803a22)
+/root/typress/deploy.sh
+/root/typress/deploy.sh sha-b803a22
+```
+
+The script takes a WAL-safe backup via `./backup-db.sh`, pulls the new image, verifies `uid=999(typress)`, `--compile-worker` clean EOF, and `sqlite3`, tags the previous image as `typress-typress:rollback`, recreates the container, and automatically rolls back if `/healthz` fails.
+
 ## Environment Variables
 
 | Variable | Default | Description |

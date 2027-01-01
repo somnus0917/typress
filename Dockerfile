@@ -47,11 +47,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && fc-cache -fv \
     && rm -rf /var/lib/apt/lists/*
 
-RUN useradd --system --create-home --home-dir /data --shell /usr/sbin/nologin typress \
+RUN groupadd --system --gid 999 typress \
+    && useradd --system --uid 999 --gid 999 --create-home --home-dir /data --shell /usr/sbin/nologin typress \
     && mkdir -p /data/pdf-cache /data/img-cache /data/typst-packages \
     && chown -R typress:typress /data
 
-COPY --from=builder /app/target/release/typress /usr/local/bin/typress
+LABEL org.opencontainers.image.source="https://github.com/somnus0917/typress"
+
+COPY --from=builder --chown=root:root --chmod=0755 /app/target/release/typress /usr/local/bin/typress
 
 USER typress
 WORKDIR /data
